@@ -42,7 +42,13 @@ print(text)  # 例如 d_{k}、F_{i_{j}}、6.102×10^{4}
 
 ## 分数与单位
 
-`numeric-fraction` 保存分子、分母、分数线及数字框，`math-generated` 标记新增的表达符号。例 `(5/9)`、`(1+1/2)` 保留精确比例，不提前做浮点近似。当前仅有来源证据的简单数字分数自动线性化。
+`numeric-fraction` 和 `symbolic-fraction` 分别保存数字分数与符号分式的分子、分母、分数线及字形框，`math-generated` 标记新增的表达符号。例 `(5/9)`、`(1+1/2)`、`(β/2)` 保留精确比例，不提前做浮点近似；`((D-d)/(2L))` 对复合操作数加括号，避免优先级变化。原有数字分数接口保持兼容。
+
+`fractions[].kind` 区分 `numeric_fraction` 与 `symbolic_fraction`。两者都必须有原始矢量分数线、完整且居中的上下字形、紧凑的距离与一致尺度；连接网格的线、长线的局部片段、被截断的操作数和额外叠放字形均不能直接接受。识别成功后先作为原子对象参与行列处理，避免分子和分母分属两行或两格。符号分式支持拉丁/希腊字母、数字、平面四则运算及配对括号；不为未识别符号补写语义。新增分式的括号、斜杠等只作表达语法，不能冒充原 PDF 字符。
+
+`fraction_reviews` 保存无法自动编码的局部分式候选及原因。检查器独立重读矢量线和字形；`fraction_encoding_review` 表示可识别的来源分式关系在输出里缺失，`fraction_layout_review` 表示结构记录里仍有待核候选，`fraction_evidence_difference` 表示编码与来源证据不符。没有提示不等于复杂公式已经穷尽识别。
+
+已有完整转换包可用 `table_refresh.refresh_table_text(source, markdown, pages=[408], recheck_fraction_grid=True)` 仅重建指定物理页。`pages` 省略时沿用全书刷新；指定页必须属于原文档范围。指定页仍从原 PDF 重读字形并重检变化的分数线角色，其他页的结构及 Markdown 正文保持原样，完整审计和分卷同步更新。下游保存的引文及文件指纹需随新 Markdown 更新，不能沿用旧哈希冒充同一版本。
 
 识别成功的单位使用 `unit-expression`，`data-unit` 保存例如 `W/(m*K)` 的 ASCII 写法，`data-unit-ast` 保存乘除及幂次树。结构记录的 `unit` 字段保存同类语法。未知符号或不平衡括号保留原文，不补猜。
 

@@ -26,7 +26,7 @@ import unicodedata
 
 import pymupdf
 from bs4 import BeautifulSoup
-from .math_witness import read_cell, verify_fraction
+from .math_witness import read_cell, verify_fraction, unclaimed_fraction_bars
 from .script_witness import read_scripts, verify_script, uncovered_candidates
 
 VERSION = "1.2.0"
@@ -203,7 +203,7 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                         or re.fullmatch(r'<a id="pdf-page-\d+"></a>', stripped)
                         or re.match(r'^\[(?:原始 PDF 第 \d+ 页|对照补线前原表)\]\(', stripped)
                         or stripped.startswith('![PDF 第 ') or stripped.startswith('![完整表格 ')
-                        or stripped.startswith('来源：'))
+                        or re.match(r'^来源：.+?，PDF 第 \d+ 页$', stripped))
             if not metadata:
                 value = re.sub(r'^#{1,6}\s+', '', line)
                 value = visible(value) if '<' in value or '&' in value else value
@@ -407,6 +407,10 @@ class Inspector:
                      region=region, source=cell['text'], converted=region.text, bbox=cell['bbox'],
                      witness='structure.jsonl (secondary evidence)')
         if region:
+            if cell.get('fraction_reviews'):
+                self.add('fraction_layout_review', 'review', page,
+                         '分式候选仍有未支持的符号或叠放关系；保留原文和原表图，未自动猜写',
+                         region=region, bbox=cell['bbox'], candidates=cell['fraction_reviews'])
             script_errors = list(region.script_errors)
             script_used = set()
             for script in region.scripts:
@@ -432,15 +436,20 @@ class Inspector:
             used = set()
             for fraction in region.fractions:
                 self.fraction_checks += 1
-                self.math_syntax_characters += 4 if 'whole' in fraction else 3
+                self.math_syntax_characters += fraction.get('generated_syntax_characters', 4 if 'whole' in fraction else 3)
                 issue = verify_fraction(fraction, chars, drawings or [], used)
                 if issue:
                     errors.append(issue)
             if len(region.fractions) != len(cell.get('fractions', [])):
                 errors.append('HTML and structured fraction counts differ')
+            missing = unclaimed_fraction_bars(chars, drawings or [], used)
+            if missing:
+                self.add('fraction_encoding_review', 'review', page,
+                         '原 PDF 有分数线及上下字形依据，但当前文字未编码分式关系',
+                         region=region, bbox=cell['bbox'], candidates=missing)
             if errors:
                 self.add('fraction_evidence_difference', 'error', page,
-                         '分数表示与原始矢量分数线/数字或生成标记不一致', region=region,
+                         '分式表示与原始矢量分数线、字形或生成标记不一致', region=region,
                          source=source, converted=region.display_text or target, bbox=cell['bbox'], issues=errors)
 
     def check_contents(self, chars: list[dict], regions: list[Region], page: int) -> set[int]:
@@ -624,7 +633,7 @@ class Inspector:
                 self.add('structure_coordinate_mismatch', 'error', number, '保存的表格坐标系与原 PDF 归一化页面不一致')
                 structure = None
         if structure:
-            drawings = page.get_drawings() if any(r.fractions or r.math_errors for r in cell_regions.values()) else []
+            drawings = page.get_drawings() if cell_regions else []
             for table in structure.get('tables', []):
                 # A grid edge can isolate a script from its base. Per-cell
                 # recognition cannot see that failure; audit the whole table.

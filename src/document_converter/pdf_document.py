@@ -100,7 +100,8 @@ def convert_pdf(source: Path, stage: Path, asset_name: str, *, copy_source: bool
                         page_images.append(relpath)
                     tables, table_issues = extract_tables(page, chars, assets, asset_name, page_number)
                     for table in tables:
-                        table['numeric_fraction_count'] = sum(len(c.get('fractions', [])) for c in table['cells'])
+                        table['numeric_fraction_count'] = sum(f.get('kind') == 'numeric_fraction' for c in table['cells'] for f in c.get('fractions', []))
+                        table['symbolic_fraction_count'] = sum(f.get('kind') == 'symbolic_fraction' for c in table['cells'] for f in c.get('fractions', []))
                         table['mixed_number_count'] = sum('whole' in f for c in table['cells'] for f in c.get('fractions', []))
                     issues.extend(table_issues)
                     excluded = {i for table in tables for cell in table["cells"] for i in cell["character_ids"]}
@@ -204,6 +205,7 @@ def convert_pdf(source: Path, stage: Path, asset_name: str, *, copy_source: bool
                                          "printed_contents_spatial_pairing": True,
                                          "printed_contents_hierarchy": True},
                  "fraction_reconstruction": {"numeric_fractions": sum(t.get('numeric_fraction_count', 0) for t in summaries),
+                                             "symbolic_fractions": sum(t.get('symbolic_fraction_count', 0) for t in summaries),
                                              "mixed_numbers": sum(t.get('mixed_number_count', 0) for t in summaries),
                                              "requires_vector_bar": True, "atomic_row_boundaries": True,
                                              "notation": "explicit_parenthesized_ratio_with_source_geometry",

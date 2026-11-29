@@ -105,6 +105,8 @@ def test_parser_does_not_count_navigation_or_scientific_attributes():
     text = '''<a id="pdf-page-1"></a>
 <!-- PDF_PAGE:1 -->
 [原始 PDF 第 1 页](source.pdf#page=1)
+几何造型有两个
+来源：
 <!-- TABLE:p00001-t01 -->
 ![完整表格 · PDF 第 1 页](table.png)
 <details><summary>展开表格文本</summary>
@@ -116,7 +118,8 @@ def test_parser_does_not_count_navigation_or_scientific_attributes():
 '''
     pages, numbers = parse_markdown(text)
     assert numbers == [1]
-    assert ''.join(r.text for r in pages[0].regions).strip() == '1.2×10³'
+    assert '来源：' in ''.join(r.text for r in pages[0].regions)
+    assert '1.2×10³' in ''.join(r.text for r in pages[0].regions)
 
 
 def test_complete_body_lines_reordered_with_unchanged_character_counts(tmp_path):

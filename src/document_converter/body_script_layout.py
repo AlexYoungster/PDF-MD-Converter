@@ -27,7 +27,7 @@ def annotate_body(blocks, chars):
         if not scripts:
             continue
         used = set()
-        issues = [issue for s in scripts if (issue := verify_script(s, original, used))]
+        issues = [issue for s in scripts if (issue := verify_script(s, chars, used))]
         if issues or key(layout['text']) != key(block['text']):
             block['script_reviews'] = [{'reason': issue} for issue in issues] or [{'reason': 'body_script_order_requires_review'}]
             continue

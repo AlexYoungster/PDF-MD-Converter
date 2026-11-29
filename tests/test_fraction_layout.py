@@ -47,7 +47,7 @@ def test_numeric_fraction_requires_bar_and_centered_nonzero_numeric_runs():
         assert layout['text']=='(5/9)'
         assert layout['source_text']=='59'
         assert len(layout['fractions'])==1
-    for kwargs in ({'bar':False},{'denominator':'0'},{'numerator':'x'}):
+    for kwargs in ({'bar':False},{'denominator':'0'},{'numerator':'='}):
         with pymupdf.open() as doc:
             p=doc.new_page()
             fraction(p,**kwargs)
@@ -184,6 +184,30 @@ def test_improper_fraction_after_integer_is_not_guessed_as_mixed():
         p.insert_text((22,52),'1',fontsize=8)
         layout=cell_layout(characters(p),p.get_drawings())
         assert 'whole' not in layout['fractions'][0]
+
+
+def test_overhanging_script_fraction_rejected_to_review_and_lateral_comma_allowed():
+    from document_converter.math_witness import verify_fraction
+    # Overhanging subscript '1' on denominator R must not be dropped to yield '1/R'.
+    with pymupdf.open() as doc:
+        p = doc.new_page()
+        fraction(p, numerator='1', denominator='R', x=30, y=50)
+        p.insert_text((36, 59), '1', fontsize=5)
+        cs = characters(p)
+        layout = cell_layout(cs, p.get_drawings())
+        assert not layout.get('fractions')
+        assert layout.get('fraction_reviews')
+
+    # Fullwidth comma whose padded bbox slightly crosses x0 on the left is punctuation, not stacked math.
+    with pymupdf.open() as doc:
+        p = doc.new_page()
+        fraction(p, numerator='1', denominator='4', x=124, y=52)
+        cs = characters(p)
+        cs.append({'id': len(cs), 'text': '，', 'bbox': [118.0, 41.0, 127.0, 57.0],
+                   'origin': [118.0, 52.0], 'size': 16.0, 'direction': (1, 0), 'block': 0, 'line': 0})
+        layout = cell_layout(cs, p.get_drawings())
+        assert len(layout['fractions']) == 1
+        assert verify_fraction(layout['fractions'][0], cs, p.get_drawings(), set()) is None
 
 
 @pytest.mark.private_source

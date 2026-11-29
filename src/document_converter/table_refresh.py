@@ -27,7 +27,7 @@ from .pdf_tables import body_blocks
 from .body_script_layout import key as body_key
 
 
-def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=False) -> dict:
+def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=False, pages=None) -> dict:
     source, markdown = source.resolve(), markdown.resolve()
     old_md = markdown.read_text(encoding='utf-8')
     md_hash = fingerprint(markdown)
@@ -39,7 +39,11 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
     assets = markdown.parent / audit['asset_directory']
     structure_path = assets / 'structure.jsonl'
     records = [json.loads(line) for line in structure_path.read_text(encoding='utf-8').splitlines()]
+    selected = None if pages is None else set(pages)
+    if selected is not None and (not selected or any(type(p) is not int or not 1<=p<=len(records) for p in selected)):
+        raise ValueError('重建页码须为文档范围内非空整数集合')
     tables = {}
+    refreshed_tables = set()
     changes = 0
     regridded_pages = []
     body_layouts = {}
@@ -48,6 +52,11 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
         if [p['pdf_page'] for p in records] != list(range(1, len(doc)+1)):
             raise ValueError('结构记录页码不完整')
         for record in records:
+            if selected is not None and record['pdf_page'] not in selected:
+                tables.update({t['id']:t for t in record['tables']})
+                continue
+            previous_text = {(t['id'], c['row'], c['column']): c['text']
+                             for t in record['tables'] for c in t['cells']}
             with oriented(doc, record['pdf_page'] - 1) as (page, chars, _):
                 coordinate = record['coordinate_space']
                 if abs(page.rect.width - coordinate['width']) > .1 or abs(page.rect.height - coordinate['height']) > .1:
@@ -78,6 +87,7 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
                 claimed = set()
                 for table in record['tables']:
                     tables[table['id']] = table
+                    refreshed_tables.add(table['id'])
                     for cell in table['cells']:
                         if cell.get('geometry_gap'):
                             continue
@@ -93,15 +103,16 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
                         value = layout['text']
                         if Counter(canonical(layout.get('source_text', value))) != Counter(canonical(''.join(c['text'] for c in original))):
                             raise ValueError(f'{table["id"]}: 重建文字违反字符守恒')
-                        changes += cell['text'] != value
-                        for key in ('source_text', 'linear_text', 'math_parts', 'fractions', 'scripts', 'script_parts', 'script_reviews'):
+                        changes += previous_text.get((table['id'], cell['row'], cell['column'])) != value
+                        for key in ('source_text', 'linear_text', 'math_parts', 'fractions', 'fraction_reviews', 'scripts', 'script_parts', 'script_reviews'):
                             cell.pop(key, None)
                         cell.update(layout)
                         cell.pop('unit', None)
                         unit = cell_unit(value)
                         if unit:
                             cell['unit'] = unit
-                    table['numeric_fraction_count'] = sum(len(c.get('fractions', [])) for c in table['cells'])
+                    table['numeric_fraction_count'] = sum(f.get('kind') == 'numeric_fraction' for c in table['cells'] for f in c.get('fractions', []))
+                    table['symbolic_fraction_count'] = sum(f.get('kind') == 'symbolic_fraction' for c in table['cells'] for f in c.get('fractions', []))
                     table['mixed_number_count'] = sum('whole' in f for c in table['cells'] for f in c.get('fractions', []))
                 adapted_body = [c | {'block': c['line'][0], 'line': c['line'][1]} for c in chars]
                 blocks = body_blocks(adapted_body, claimed, [t['bbox'] for t in record['tables']])
@@ -118,6 +129,8 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
         if table_id in seen or table_id not in tables:
             raise ValueError('Markdown 表格标记与结构记录不一致')
         seen.add(table_id)
+        if table_id not in refreshed_tables:
+            continue
         start = old_md.index('<summary>', marker.end())
         end = old_md.index('</details>', start)
         table=tables[table_id]
@@ -139,6 +152,8 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
     body_changes = 0
     for pi, marker in enumerate(page_markers):
         number = int(marker[1])
+        if selected is not None and number not in selected:
+            continue
         end = page_markers[pi+1].start() if pi+1 < len(page_markers) else len(old_md)
         candidates = body_layouts.get(number, [])
         page_text = old_md[marker.end():end]
@@ -200,8 +215,9 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
         raise ValueError('重建期间输入变化')
     audit['extraction_model'] = f'PyMuPDF original glyphs + rectangular cells and spans; {REVISION}'
     audit.setdefault('fraction_reconstruction', {}).update({
-        'numeric_fractions': sum(t['numeric_fraction_count'] for t in tables.values()),
-        'mixed_numbers': sum(t['mixed_number_count'] for t in tables.values())})
+        'numeric_fractions': sum(t.get('numeric_fraction_count',0) for t in tables.values()),
+        'symbolic_fractions': sum(t.get('symbolic_fraction_count',0) for t in tables.values()),
+        'mixed_numbers': sum(t.get('mixed_number_count',0) for t in tables.values())})
     audit['table_details'] = [
         {k:v for k,v in t.items() if k not in {'cells','x_boundaries','y_boundaries','inferred_rules'}} |
         {'inferred_rule_count':len(t['inferred_rules'])} for t in tables.values()]
@@ -215,6 +231,7 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
                     f'- 补绘缺失行线的表格：{audit["repaired_tables"]} 个；原表对照图同时保留',new_md)
     audit['table_text_refresh'] = {'previous_markdown_sha256': md_hash, 'source_sha256': source_hash,
                                    'changed_cells': changes, 'tables': len(tables),
+                                   'refreshed_pdf_pages': sorted(selected) if selected is not None else list(range(1,len(records)+1)),
                                    'fraction_grid_rechecked_pages': regridded_pages,
                                    'method': 'original PDF local baselines, letter/numeric script runs with provenance, vector fractions and conservative unit syntax'}
     audit['script_reconstruction'] = {
@@ -259,5 +276,5 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
                 original.replace(target)
             raise
     staged_images.cleanup()
-    return {'tables': len(tables), 'changed_cells': changes, 'changed_body_blocks': body_changes, 'fraction_grid_rechecked_pages':regridded_pages,
+    return {'tables': len(tables), 'refreshed_tables': len(refreshed_tables), 'changed_cells': changes, 'changed_body_blocks': body_changes, 'fraction_grid_rechecked_pages':regridded_pages,
             'markdown_sha256': fingerprint(markdown)}

@@ -306,3 +306,37 @@ def test_ambiguous_left_operator_is_not_guessed_as_script_base(operator):
     layout = table_layout(cs)
     assert not layout.get('scripts')
     assert uncovered_candidates(cs, set())
+
+
+def test_prose_punctuation_is_never_promoted_to_script_and_page_witness_checks_intervening():
+    from document_converter.body_script_layout import annotate_body
+    # Fullwidth CJK colon whose advance width is half em and slightly offset from digits.
+    colon = {'id': 0, 'text': '：', 'bbox': [128.0, 491.0, 132.0, 509.0],
+             'origin': [128.0, 501.7], 'size': 7.76, 'direction': (1, 0), 'block': 0, 'line': 0}
+    four = {'id': 1, 'text': '4', 'bbox': [135.0, 495.8, 138.9, 504.9],
+            'origin': [135.0, 502.7], 'size': 7.76, 'direction': (1, 0), 'block': 0, 'line': 0}
+    nine = {'id': 2, 'text': '9', 'bbox': [138.9, 495.8, 142.7, 504.9],
+            'origin': [138.9, 502.7], 'size': 7.76, 'direction': (1, 0), 'block': 0, 'line': 0}
+    assert not table_layout([colon, four, nine]).get('scripts')
+
+    # Body script skipping an intervening glyph on the same baseline across blocks -> review, not broken HTML.
+    base = glyph('D', 0, 20, 10, 0)
+    intervening = glyph('x', 6.5, 20, 10, 1)
+    small = glyph('2', 14.0, 22.4, 6, 2)
+    # Force gap inside script reach while skipping intervening glyph belonging to another block.
+    small['bbox'] = [8.0, 17.4, 11.0, 23.4]
+    intervening['bbox'] = [5.8, 12.0, 7.8, 22.0]
+    annotated = annotate_body([{'text': 'D2', 'character_ids': [0, 2]}], [base, intervening, small])
+    assert not annotated[0].get('scripts')
+    assert annotated[0].get('script_reviews')
+
+
+def test_rotated_vertical_caption_preserves_reading_direction():
+    from document_converter.pdf_tables import body_blocks
+    cs = [
+        {'id': i, 'text': ch, 'bbox': [403.5, 350.0 - i * 8, 412.0, 358.0 - i * 8],
+         'origin': [410.0, 358.0 - i * 8], 'size': 8.24, 'direction': (0.0, -1.0), 'block': 0, 'line': 0}
+        for i, ch in enumerate('图1-2 轴')
+    ]
+    blocks = body_blocks(cs, set(), [])
+    assert [b['text'] for b in blocks] == ['图1-2 轴']

@@ -206,6 +206,49 @@ def test_printed_volume_entries_never_become_volume_boundaries():
     assert volume_pages(md, 1) == []
 
 
+def test_offset_two_column_baselines_and_numbered_headings_never_cross_pair():
+    from document_converter.printed_toc import reconstruct
+    chars = []
+    block_id = [0]
+
+    def add_line(text, x, y, size=8.83):
+        b = block_id[0]
+        block_id[0] += 1
+        out = []
+        cx = x
+        for ch in text:
+            c = {'id': len(chars), 'text': ch, 'bbox': [cx, y - size * 0.8, cx + size * 0.55, y + size * 0.2],
+                 'origin': [cx, y], 'size': size, 'direction': (1, 0), 'block': b, 'line': 0}
+            chars.append(c)
+            out.append(c)
+            cx += size * 0.55
+        return {'chars': out, 'y': y, 'x': x, 'size': size}
+
+    lines = [
+        add_line('目录', 220, 40, 12.0),
+        add_line('5.3.1 磨床精密加工', 45.0, 577.36),
+        add_line('…………', 196.0, 577.11, size=17.52),
+        add_line('725', 237.0, 577.11),
+        add_line('1. 外圆磨床', 45.0, 590.21),
+        add_line('…………', 196.0, 590.02, size=18.24),
+        add_line('725', 237.0, 590.02),
+        add_line('4. 标记示例', 274.0, 575.95),
+        add_line('…………', 344.0, 575.75, size=18.24),
+        add_line('818', 465.0, 575.75),
+        add_line('5. 砂轮平衡', 274.0, 588.95),
+        add_line('…………', 344.0, 588.95, size=18.24),
+        add_line('818', 465.0, 588.95),
+    ]
+    model = reconstruct(lines, lambda cs: ''.join(c['text'] for c in cs).strip())
+    assert model is not None
+    assert [(e['title'], e['page']) for e in model['entries']] == [
+        ('5.3.1 磨床精密加工', '725'),
+        ('1. 外圆磨床', '725'),
+        ('4. 标记示例', '818'),
+        ('5. 砂轮平衡', '818'),
+    ]
+
+
 @pytest.mark.private_source
 def test_user_book_all_five_contents_pages(tmp_path):
     source = Path(__file__).resolve().parents[1] / 'origin/典型精密零件机械加工工艺分析及实例_第2版.pdf'

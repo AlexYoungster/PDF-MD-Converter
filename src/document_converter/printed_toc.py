@@ -16,7 +16,7 @@ from .body_script_layout import annotate_body
 
 _LEAD = r"[.…·．](?:[.…·．\s]*[.…·．]){2,}"
 _PAGE = r"(?:\d{1,6}(?:[-–—]\d{1,6})?|[IVXLCDMivxlcdm]{1,12}|[Ⅰ-Ⅻⅰ-ⅻ]+|[A-Z]-\d{1,5})"
-_PAIR = re.compile(rf"(?P<leader>{_LEAD})\s*(?P<page>{_PAGE})(?![0-9A-Za-z])")
+_PAIR = re.compile(rf"(?P<leader>{_LEAD})\s*(?P<page>{_PAGE})(?!\.?\d|[A-Za-z]|\.(?=\s*\S))")
 _HEADING = re.compile(r"^(?:目录|目次|contents|tableofcontents)$", re.I)
 _ROOT = re.compile(r"^(?:第\s*[\d一二三四五六七八九十百千零〇]+\s*[卷篇章部]|(?:chapter|part|book)\s+[\divxlcdm]+\b)", re.I)
 _FRONT = re.compile(r"^(?:前\s*言|序(?:言)?|绪论|引言|后记|参考文献|附录|foreword|preface|references|appendix)$", re.I)
@@ -37,17 +37,38 @@ def _depth(text: str) -> int | None:
     return None
 
 
+def _line_text_size(line: dict) -> float:
+    sizes = [c['size'] for c in line['chars'] if c['text'].strip() and c['text'] not in '.…·．']
+    return median(sizes) if sizes else line['size']
+
+
 def _spatial_rows(lines: list[dict]) -> list[dict]:
-    rows: list[dict] = []
-    for line in sorted(lines, key=lambda item: (item['y'], item['x'])):
-        # Baselines, not font bounding-box tops, align mixed CJK/Latin runs.
-        tolerance = max(1.3, min(line['size'], 14) * .18)
-        candidates = [r for r in rows[-4:] if abs(r['y'] - line['y']) <= tolerance]
-        if candidates:
-            row = min(candidates, key=lambda r: abs(r['y'] - line['y']))
-            row['chars'].extend(line['chars'])
-        else:
-            rows.append({'y': line['y'], 'chars': list(line['chars'])})
+    clusters = [
+        {'min_y': line['y'], 'max_y': line['y'], 'size': _line_text_size(line), 'chars': list(line['chars'])}
+        for line in sorted(lines, key=lambda item: (item['y'], item['x']))
+    ]
+    # Merge closest adjacent baselines first (complete-linkage bounded by
+    # tolerance) so greedy top-down order never steals an item from a tighter
+    # same-column baseline just below it.
+    while len(clusters) > 1:
+        best = None
+        for idx in range(len(clusters) - 1):
+            left, right = clusters[idx], clusters[idx + 1]
+            span = max(left['max_y'], right['max_y']) - min(left['min_y'], right['min_y'])
+            tol = max(1.3, min(left['size'], right['size'], 14) * .18)
+            if span <= tol:
+                cand = (span, idx)
+                if best is None or cand < best:
+                    best = cand
+        if best is None:
+            break
+        _, idx = best
+        left, right = clusters[idx], clusters.pop(idx + 1)
+        left['min_y'] = min(left['min_y'], right['min_y'])
+        left['max_y'] = max(left['max_y'], right['max_y'])
+        left['size'] = min(left['size'], right['size'])
+        left['chars'].extend(right['chars'])
+    rows = [{'y': (c['min_y'] + c['max_y']) / 2, 'chars': c['chars']} for c in clusters]
     for row in rows:
         row['chars'].sort(key=lambda c: (c['bbox'][0], c['id']))
     return rows

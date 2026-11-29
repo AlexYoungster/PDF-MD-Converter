@@ -98,6 +98,11 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
             annotation = all(c['text'] in FOOTNOTES for c in nonspace)
             if not nonspace or any('\ue000' in c['text'] for c in nonspace):
                 continue
+            # Prose punctuation (e.g. halfwidth-em CJK '：') is never a standalone
+            # superscript/subscript or left prescript on an adjacent numeral.
+            if not any(ch.isalnum() or ch in FOOTNOTES or ch in '+-−=′″*\'' or unicodedata.category(ch).startswith('S')
+                       for c in nonspace for ch in c['text']):
+                continue
             first = nonspace[0]
             run_em = max(effective_em(c) for c in nonspace)
             candidates = []
@@ -118,6 +123,10 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
                     # while belonging to the expression around the true base.
                     # Keep those cases for the independent recall review.
                     if side == 'left' and not base['text'][-1].isalnum():
+                        continue
+                    if side == 'left' and not all(
+                            ch.isdigit() or ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ch in '+-−*'
+                            for c in nonspace for ch in c['text']):
                         continue
                     boundary_gap = (first['bbox'][0]-base['bbox'][2] if side == 'right'
                                     else base['bbox'][0]-nonspace[-1]['bbox'][2])

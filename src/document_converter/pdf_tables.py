@@ -19,7 +19,7 @@ from .fraction_layout import detect_fractions, atomic_glyphs, cell_layout, fract
 import pymupdf
 
 
-REVISION = "geometry-grid-10-spatial-printed-contents"
+REVISION = "geometry-grid-11-evidenced-symbolic-fractions"
 
 _SUPERSCRIPT = str.maketrans({"0": "⁰", "1": "¹", "2": "²", "3": "³",
                               "4": "⁴", "5": "⁵", "6": "⁶",
@@ -298,7 +298,8 @@ def extract_tables(page: pymupdf.Page, chars: list[dict], assets: Path, asset_na
                 unit = cell_unit(cell['text'])
                 if unit:
                     cell['unit'] = unit
-            table['numeric_fraction_count'] = sum(len(c.get('fractions', [])) for c in table['cells'])
+            table['numeric_fraction_count'] = sum(f.get('kind') == 'numeric_fraction' for c in table['cells'] for f in c.get('fractions', []))
+            table['symbolic_fraction_count'] = sum(f.get('kind') == 'symbolic_fraction' for c in table['cells'] for f in c.get('fractions', []))
             render_table(page, table, assets / "tables", asset_name)
             if table["geometry_gaps"]:
                 issues.append(f"{table_id}: {table['geometry_gaps']} geometric gaps retained as empty cells")
@@ -398,6 +399,13 @@ def body_blocks(chars: list[dict], excluded: set[int],
     physical_lines = []
     for (block, source_line), group in source_lines.items():
         ordered = sorted(group, key=lambda c: c["id"])
+        # Non-horizontal lines (e.g. 90 deg rotated figure captions) advance
+        # along their direction vector, not left-to-right on one Y baseline.
+        if ordered and abs(ordered[0]["direction"][0]) <= 0.9:
+            dx, dy = ordered[0]["direction"]
+            ordered = sorted(group, key=lambda c: (c["origin"][0] * dx + c["origin"][1] * dy, c["id"]))
+            physical_lines.append((block, source_line, ordered))
+            continue
         runs: list[list[dict]] = []
         for char in ordered:
             if runs:

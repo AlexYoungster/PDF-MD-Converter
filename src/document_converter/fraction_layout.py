@@ -1,4 +1,4 @@
-"""Numeric fractions grounded in PDF vector bars and original glyphs.
+"""Fractions grounded in PDF vector bars and original glyphs.
 
 Detection precedes grid repair: a fraction is an indivisible layout object.
 Added linear notation is recorded separately from original text characters.
@@ -13,6 +13,60 @@ from statistics import median
 from .glyph_layout import table_layout, script_value, script_html, _script_content
 
 NUMBER = re.compile(r'[+−-]?\d+(?:\.\d+)?')
+SYMBOL = r'[A-Za-zΑ-Ωα-ωϑϕϖϱ]+'
+TOKEN = re.compile(r'\d+(?:\.\d+)?|' + SYMBOL + r'|[()+−*/×÷-]')
+ATOM = re.compile(r'[+−-]?(?:\d+(?:\.\d+)?|[A-Za-zΑ-Ωα-ωϑϕϖϱ])')
+
+
+def simple_operand(value):
+    """Accept source-spelled flat arithmetic, without interpreting identifiers.
+
+    Superscripts, roots, stacked subexpressions and unknown glyphs need their
+    own evidence model; do not flatten them into an invented expression.
+    """
+    tokens = TOKEN.findall(value)
+    if not tokens or ''.join(tokens) != value or len(tokens) > 80:
+        return False
+    position = 0
+
+    def factor(depth):
+        nonlocal position
+        if depth > 8 or position >= len(tokens):
+            return False
+        if tokens[position] in ('+', '−', '-'):
+            position += 1
+        if position >= len(tokens):
+            return False
+        if tokens[position] == '(':
+            position += 1
+            if not expression(depth + 1) or position >= len(tokens) or tokens[position] != ')':
+                return False
+            position += 1
+            return True
+        if re.fullmatch(r'\d+(?:\.\d+)?|' + SYMBOL, tokens[position]):
+            position += 1
+            return True
+        return False
+
+    def expression(depth):
+        nonlocal position
+        if not factor(depth):
+            return False
+        while position < len(tokens) and tokens[position] != ')':
+            if tokens[position] in ('+', '−', '-', '*', '/', '×', '÷'):
+                position += 1
+            # Adjacent source factors such as 2L retain implicit multiplication.
+            if not factor(depth):
+                return False
+        return True
+
+    return expression(0) and position == len(tokens)
+
+
+def ratio_syntax(numerator, denominator):
+    """Group compound operands so linearization cannot change precedence."""
+    a, b = not ATOM.fullmatch(numerator), not ATOM.fullmatch(denominator)
+    return '(' + ('(' if a else ''), (')' if a else '') + '/' + ('(' if b else ''), (')' if b else '') + ')'
 
 
 def horizontal_segments(drawings):
@@ -52,11 +106,11 @@ def horizontal_runs(drawings):
         yield from runs
 
 
-def detect_fractions(chars, drawings):
-    """Recognize simple numeric fractions, never infer a missing bar.
+def detect_fractions(chars, drawings, *, reviews=None):
+    """Recognize evidenced numeric and symbolic fractions; never invent a bar.
 
-    Unknown symbolic or nested fractions remain source text. Candidate bars
-    need centered numeric runs above/below, comparable em and compact height.
+    Unknown or nested layout remains source text. Candidate bars need complete
+    centered expression runs above/below, comparable em and compact height.
     Short grid lines, minus signs and underlines alone are insufficient.
     """
     if not chars:
@@ -96,8 +150,8 @@ def detect_fractions(chars, drawings):
         num = sorted((c for c in upper if abs(c['origin'][1]-ny) <= .65), key=lambda c: c['bbox'][0])
         den = sorted((c for c in lower if abs(c['origin'][1]-dy) <= .65), key=lambda c: c['bbox'][0])
         a, b = ''.join(c['text'] for c in num), ''.join(c['text'] for c in den)
-        if not NUMBER.fullmatch(a) or not NUMBER.fullmatch(b) or float(b.replace('−', '-')) == 0:
-            continue
+        supported = simple_operand(a) and simple_operand(b)
+        zero = bool(NUMBER.fullmatch(b) and float(b.replace('−', '-')) == 0)
         ids = {c['id'] for c in num+den}
         if ids & claimed:
             continue
@@ -110,9 +164,12 @@ def detect_fractions(chars, drawings):
             base=median(c['origin'][1] for c in run)
             neighbors=[c for k in range(int(left//32)-1,int(right//32)+2) for c in buckets.get(k,[])
                        if c['id'] not in ids and abs(c['origin'][1]-base)<=.65]
-            if any(c['text'] in '0123456789.+−-' and
+            if any(TOKEN.fullmatch(c['text']) and
                    (0<=left-c['bbox'][2]<=max(1,em*.35) or 0<=c['bbox'][0]-right<=max(1,em*.35))
                    for c in neighbors):
+                complete=False; break
+            if any(right['bbox'][0] - left['bbox'][2] > max(2, em*.45)
+                   for left, right in zip(run, run[1:])):
                 complete=False; break
         if not complete:
             continue
@@ -122,18 +179,54 @@ def detect_fractions(chars, drawings):
                 or abs((db[0]+db[2])/2-(x0+x1)/2) > max(1.5, (x1-x0)*.22)):
             continue
         # Require empty space at the bar itself, and exclude a text minus whose
-        # glyph coincides with the vector. A numerator/denominator is a run.
-        if any(c['id'] not in ids and x0 <= (c['bbox'][0]+c['bbox'][2])/2 <= x1
-               and abs(c['origin'][1]-y) < em*.18 for c in nearby):
+        # glyph coincides with the vector. Also reject fractions when a stacked,
+        # overhanging, or script-attached glyph belongs to the operand.
+        def _has_operand_glyph(c):
+            return any(ch.isalnum() or ch in '+-−*/×÷=()[]' for ch in c['text'])
+
+        def _inside_box(c, box):
+            cx = (c['bbox'][0] + c['bbox'][2]) / 2
+            cy = (c['bbox'][1] + c['bbox'][3]) / 2
+            return box[0] - .05 <= cx <= box[2] + .05 and box[1] - .05 <= cy <= box[3] + .05
+
+        def _is_script_on(c, box, base_y, above):
+            if c['size'] >= em * .84 or not _has_operand_glyph(c):
+                return False
+            cx = (c['bbox'][0] + c['bbox'][2]) / 2
+            if not (box[0] - 1 <= cx <= box[2] + em * .55):
+                return False
+            dy_s = base_y - c['origin'][1] if above else c['origin'][1] - base_y
+            return .65 < dy_s <= em * .85
+
+        stacked = [
+            c for k in range(int(x0 // 32) - 1, int(x1 // 32) + 2)
+            for c in buckets.get(k, [])
+            if c['id'] not in ids and (
+                (x0 <= (c['bbox'][0] + c['bbox'][2]) / 2 <= x1
+                 and ny - .65 <= c['origin'][1] <= dy + .65
+                 and ((c['bbox'][0] >= x0 - 1 and c['bbox'][2] <= x1 + 1) or _has_operand_glyph(c)))
+                or _inside_box(c, nb)
+                or _inside_box(c, db)
+                or _is_script_on(c, nb, ny, True)
+                or _is_script_on(c, db, dy, False)
+            )
+        ]
+        if not supported or zero or stacked:
+            if reviews is not None:
+                reviews.append({'bar': bar, 'character_ids': sorted(ids | {c['id'] for c in stacked}),
+                                'numerator': a, 'denominator': b,
+                                'reason': 'additional_stacked_glyphs' if stacked else 'zero_denominator' if zero else 'unsupported_operand_syntax',
+                                'action': 'retained_source_text_and_table_image'})
             continue
         claimed.update(ids)
-        result.append({'id': f'f{min(ids)}', 'kind': 'numeric_fraction', 'numerator': a, 'denominator': b,
+        numeric = bool(NUMBER.fullmatch(a) and NUMBER.fullmatch(b))
+        result.append({'id': f'f{min(ids)}', 'kind': 'numeric_fraction' if numeric else 'symbolic_fraction', 'numerator': a, 'denominator': b,
                        'bar': bar, 'numerator_bbox': nb, 'denominator_bbox': db,
                        'character_ids': sorted(ids), 'path_item': horizontal['items'][0],
                        'path_items': horizontal['items'],
                        'anchor': [x0, (ny+dy)/2], 'em': em,
                        'baseline_extent': [ny, dy],
-                       'evidence': 'vector_bar_and_centered_numeric_runs'})
+                       'evidence': 'vector_bar_and_centered_numeric_runs' if numeric else 'vector_bar_and_complete_expression_runs'})
     return result
 
 
@@ -166,9 +259,13 @@ def cell_layout(chars, drawings):
 
 
 def _cell_layout(chars, drawings, *, infer_scripts=True):
-    fractions = detect_fractions(chars, drawings)
+    reviews = []
+    fractions = detect_fractions(chars, drawings, reviews=reviews)
     if not fractions:
-        return table_layout(chars, infer_scripts=infer_scripts)
+        layout = table_layout(chars, infer_scripts=infer_scripts)
+        if reviews:
+            layout['fraction_reviews'] = reviews
+        return layout
     # A proper fraction immediately after a complete unsigned integer on its
     # midline is a mixed number only in a numeric context. Encode addition
     # explicitly instead of the ambiguous juxtaposition 1(1/2).
@@ -216,13 +313,15 @@ def _cell_layout(chars, drawings, *, infer_scripts=True):
             return script_value(scripts[part['script']], scripts)
         f = by_id[part['fraction']]
         integer = f.get('whole','')
-        return ('('+ (integer+'+' if integer else '') + f'{f["numerator"]}/{f["denominator"]})'
+        opening, separator, closing = ratio_syntax(f['numerator'], f['denominator'])
+        return (opening + (integer+'+' if integer else '') + f['numerator'] + separator + f['denominator'] + closing
                 if notation else integer+f['numerator']+f['denominator'])
     return {'text': ''.join(value(p, True) for p in parts),
             'source_text': ''.join(value(p, False) for p in parts),
             'linear_text': ''.join((('_{' if scripts[p['script']]['role'] == 'sub' else '^{') +
                                    _script_content(scripts[p['script']], scripts, linear=True) + '}') if 'script' in p else value(p, True) for p in parts),
             'math_parts': parts, 'fractions': fractions,
+            **({'fraction_reviews': reviews} if reviews else {}),
             **{k: layout[k] for k in ('scripts', 'script_reviews') if k in layout}}
 
 
@@ -249,14 +348,16 @@ def fraction_html(cell, render):
         whole_attr = f' data-mixed-integer="{whole}"' if whole is not None else ''
         mixed = (f'<span class="mixed-integer">{whole}</span><span class="math-generated">+</span>'
                  if whole is not None else '')
-        output.append(f'<span class="numeric-fraction" data-fraction="{ratio}"{whole_attr} data-source-geometry="{attrs}" '
+        opening, separator, closing = ratio_syntax(f['numerator'], f['denominator'])
+        css = 'symbolic-fraction' if f.get('kind') == 'symbolic_fraction' else 'numeric-fraction'
+        output.append(f'<span class="{css}" data-fraction="{ratio}"{whole_attr} data-source-geometry="{attrs}" '
                       'style="white-space:nowrap">'
-                      '<span class="math-generated">(</span>'
+                      f'<span class="math-generated">{opening}</span>'
                       + mixed +
                       f'<span class="fraction-numerator">{html.escape(f["numerator"])}</span>'
-                      '<span class="math-generated">/</span>'
+                      f'<span class="math-generated">{separator}</span>'
                       f'<span class="fraction-denominator">{html.escape(f["denominator"])}</span>'
-                      '<span class="math-generated">)</span></span>')
+                      f'<span class="math-generated">{closing}</span></span>')
     result = ''.join(output)
     # A script atom may split a unit token (m + superscript 2). Preserve the
     # complete unit AST, rather than parsing only the remaining text pieces.
