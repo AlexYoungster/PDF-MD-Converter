@@ -18,6 +18,8 @@ import pymupdf
 from bs4 import BeautifulSoup
 
 from .fidelity import SpatialIndex, canonical, fingerprint, oriented
+from .page_margins import detect_margins, margin_exclusions
+from .page_markers import inspection_markers, page_number
 from .pdf_tables import REVISION, editable_table, extract_tables
 from .units import cell_unit
 from .fraction_layout import cell_layout, detect_fractions
@@ -51,13 +53,14 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
     with pymupdf.open(source) as doc:
         if [p['pdf_page'] for p in records] != list(range(1, len(doc)+1)):
             raise ValueError('结构记录页码不完整')
+        margins = detect_margins(doc) if audit.get('margin_filter') else {}
         for record in records:
             if selected is not None and record['pdf_page'] not in selected:
                 tables.update({t['id']:t for t in record['tables']})
                 continue
             previous_text = {(t['id'], c['row'], c['column']): c['text']
                              for t in record['tables'] for c in t['cells']}
-            with oriented(doc, record['pdf_page'] - 1) as (page, chars, _):
+            with oriented(doc, record['pdf_page'] - 1) as (page, chars, angle):
                 coordinate = record['coordinate_space']
                 if abs(page.rect.width - coordinate['width']) > .1 or abs(page.rect.height - coordinate['height']) > .1:
                     raise ValueError('原始 PDF 坐标系与结构记录不一致')
@@ -114,9 +117,16 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
                     table['numeric_fraction_count'] = sum(f.get('kind') == 'numeric_fraction' for c in table['cells'] for f in c.get('fractions', []))
                     table['symbolic_fraction_count'] = sum(f.get('kind') == 'symbolic_fraction' for c in table['cells'] for f in c.get('fractions', []))
                     table['mixed_number_count'] = sum('whole' in f for c in table['cells'] for f in c.get('fractions', []))
+                original_page = doc[record['pdf_page'] - 1]
+                table_boxes = [t['bbox'] for t in record['tables']]
+                margin_ids, _ = margin_exclusions(chars, margins.get(record['pdf_page'], []),
+                                                  original_page.cropbox.width, original_page.cropbox.height,
+                                                  angle, table_boxes)
                 adapted_body = [c | {'block': c['line'][0], 'line': c['line'][1]} for c in chars]
-                blocks = body_blocks(adapted_body, claimed, [t['bbox'] for t in record['tables']])
-                candidates = [b for b in blocks if b.get('scripts')]
+                blocks = body_blocks(adapted_body, claimed | margin_ids, table_boxes)
+                figure_glyphs = {i for figure in record.get('figures', []) for i in figure.get('caption_character_ids', [])}
+                candidates = [b for b in blocks if b.get('scripts')
+                              and figure_glyphs.isdisjoint(b['character_ids'])]
                 body_layouts[record['pdf_page']] = candidates
                 record['body_scripts'] = []
                 record['body_script_reviews'] = [b['script_reviews'] for b in blocks if b.get('script_reviews')]
@@ -148,10 +158,10 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
         raise ValueError('Markdown 缺少结构记录对应的表格')
     # Insert semantic tags only where existing prose is an exact normalized
     # witness. Never reflow a paragraph merely to make an attachment fit.
-    page_markers = list(re.finditer(r'(?m)^<!-- PDF_PAGE:(\d+) -->\s*$', old_md))
+    page_markers = inspection_markers(old_md)
     body_changes = 0
     for pi, marker in enumerate(page_markers):
-        number = int(marker[1])
+        number = page_number(marker)
         if selected is not None and number not in selected:
             continue
         end = page_markers[pi+1].start() if pi+1 < len(page_markers) else len(old_md)
@@ -162,6 +172,10 @@ def refresh_table_text(source: Path, markdown: Path, *, recheck_fraction_grid=Fa
                            for prior in existing}
         lines = []
         for line in re.finditer(r'(?m)^.+$', page_text):
+            if (line.start() == 0 and not page_text.startswith('\n')
+                    or line.end() == len(page_text) and not page_text.endswith('\n')):
+                # A block-level script rewrite would interrupt inline page flow.
+                continue
             if any(prior.start() <= line.start() < prior.end() for prior in existing):
                 continue
             value = line[0]

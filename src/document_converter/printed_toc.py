@@ -14,12 +14,12 @@ from typing import Callable
 
 from .body_script_layout import annotate_body
 
-_LEAD = r"[.…·．](?:[.…·．\s]*[.…·．]){2,}"
+_LEAD = r"(?:[.…·．](?:[.…·．\s]*[.…·．]){2,}|…(?:\s*…)?)"
 _PAGE = r"(?:\d{1,6}(?:[-–—]\d{1,6})?|[IVXLCDMivxlcdm]{1,12}|[Ⅰ-Ⅻⅰ-ⅻ]+|[A-Z]-\d{1,5})"
 _PAIR = re.compile(rf"(?P<leader>{_LEAD})\s*(?P<page>{_PAGE})(?!\.?\d|[A-Za-z]|\.(?=\s*\S))")
 _HEADING = re.compile(r"^(?:目录|目次|contents|tableofcontents)$", re.I)
 _ROOT = re.compile(r"^(?:第\s*[\d一二三四五六七八九十百千零〇]+\s*[卷篇章部]|(?:chapter|part|book)\s+[\divxlcdm]+\b)", re.I)
-_FRONT = re.compile(r"^(?:前\s*言|序(?:言)?|绪论|引言|后记|参考文献|附录|foreword|preface|references|appendix)$", re.I)
+_FRONT = re.compile(r"^(?:(?:第\s*[\d一二三四五六七八九十]+\s*版\s*)?前\s*言|序(?:言)?|绪论|引言|后记|参考文献|附录|foreword|preface|references|appendix)$", re.I)
 _OUTLINE = re.compile(r"^(\d+(?:\s*[.．]\s*\d+)+)\s*\D")
 
 
@@ -103,6 +103,46 @@ def _title(rows: list[list[dict]], render: Callable) -> str:
     return value
 
 
+def _column_rows(lines: list[dict], em: float) -> tuple[list[dict], list[dict]]:
+    # Get candidate label edges before clustering any baselines. Two printed
+    # columns can have almost identical baselines and slightly different pitch.
+    edge_groups: list[list[float]] = []
+    candidates = [max(c['bbox'][2] for c in line['chars'] if c['text'].strip())
+                  for line in lines if re.fullmatch(_PAGE, line['text'].replace(' ', ''))]
+    for right in sorted(candidates):
+        if not edge_groups or right - median(edge_groups[-1]) > em * 1.25:
+            edge_groups.append([])
+        edge_groups[-1].append(right)
+    edges = [median(group) for group in edge_groups if len(group) >= 4]
+    cuts = [edge + min(em * .65, (following - edge) * .08)
+            for edge, following in zip(edges, edges[1:]) if following - edge >= em * 7]
+    if not cuts:
+        return _spatial_rows(lines), []
+    columns = [[] for _ in range(len(cuts) + 1)]
+    spanning = []
+    top = sorted(lines, key=lambda line: line['y'])[:10]
+    headings = [row for row in _spatial_rows(top)
+                if _HEADING.fullmatch(re.sub(r'\s', '', ''.join(c['text'] for c in row['chars'])))]
+    heading_ids = {c['id'] for row in headings for c in row['chars']}
+    spanning.extend(row | {'spanning': True} for row in headings)
+    for line in lines:
+        chars = [c for c in line['chars'] if c['id'] not in heading_ids]
+        visible = [c for c in chars if c['text'].strip()]
+        if not visible:
+            continue
+        left, _, right, _ = _box(visible)
+        if (any(left < cut < right or abs((left + right) / 2 - cut) <= em * 1.65 for cut in cuts)
+                and (_ROOT.match(line['text']) or _HEADING.fullmatch(re.sub(r'\s', '', line['text'])))):
+            spanning.append({'chars': chars, 'y': line['y'], 'spanning': True})
+            continue
+        for column, (lo, hi) in enumerate(zip([-float('inf'), *cuts], [*cuts, float('inf')])):
+            group = [c for c in chars if lo <= (c['bbox'][0] + c['bbox'][2]) / 2 < hi]
+            if any(c['text'].strip() for c in group):
+                columns[column].append(line | {'chars': group, 'x': group[0]['bbox'][0]})
+    rows = [row for subset in columns for row in _spatial_rows(subset)]
+    return rows, spanning
+
+
 def reconstruct(lines: list[dict], render: Callable[[list[dict]], str]) -> dict | None:
     """Return a conservative spatial model, or leave the ordinary prose path.
 
@@ -112,10 +152,13 @@ def reconstruct(lines: list[dict], render: Callable[[list[dict]], str]) -> dict 
     """
     if not lines:
         return None
-    rows = _spatial_rows(lines)
-    explicit = any(_HEADING.fullmatch(re.sub(r'\s', '', render(r['chars']))) for r in rows[:6])
-    em = median(c['size'] for r in rows for c in r['chars'] if c['text'].strip())
-    anchors, leftovers = [], []
+    em = median(c['size'] for line in lines for c in line['chars'] if c['text'].strip())
+    # Tests and embedders may supply physical lines without pre-rendered text.
+    lines = [line if 'text' in line else line | {'text': render(line['chars'])} for line in lines]
+    rows, spanning = _column_rows(lines, em)
+    first_rows = sorted(rows + spanning, key=lambda row: row['y'])[:6]
+    explicit = any(_HEADING.fullmatch(re.sub(r'\s', '', render(r['chars']))) for r in first_rows)
+    anchors, leftovers = [], list(spanning)
     for row in rows:
         cs = _separated(row['chars'], em)
         raw = ''.join(c['text'] for c in cs)
@@ -181,48 +224,92 @@ def reconstruct(lines: list[dict], render: Callable[[list[dict]], str]) -> dict 
             if not chunks:
                 chunks.append([])
             chunks[-1].append(c)
-        fragments.extend({'chars': chunk, 'y': row['y']} for chunk in chunks
+        fragments.extend({'chars': chunk, 'y': row['y'], 'spanning': row.get('spanning', False)} for chunk in chunks
                          if any(c['text'].strip() for c in chunk))
     extras, reviews = [], []
+    first_y, last_y = min(a['y'] for a in anchors), max(a['y'] for a in anchors)
+    # A title can end at the top of the next printed column. Match only
+    # numbered prefixes and an immediately following indented label row.
+    boundaries = [first_y - 1, *sorted(r['y'] for r in spanning if r['y'] >= first_y
+                                       and _ROOT.match(render(r['chars']))), last_y + max(24, em * 2)]
+    for start, end in zip(boundaries, boundaries[1:]):
+        for col, group in enumerate(groups[:-1]):
+            prior = [a for a in group if start <= a['y'] < end]
+            following_rows = [a for a in groups[col + 1] if start <= a['y'] < end and not a.get('cross_column')]
+            if not prior or not following_rows:
+                continue
+            following = min(following_rows, key=lambda a: a['y'])
+            tail = sorted((f for f in fragments
+                           if max(a['y'] for a in prior) < f['y'] < end
+                           and group[0]['left_edge'] - em <= _box(f['chars'])[0] <= max(a['right'] for a in group)
+                           and not f['spanning']), key=lambda f: f['y'])
+            if (not tail or following['y'] > min(a['y'] for a in prior) + em * 2
+                    or not following['title_chars']
+                    or tail[0]['y'] - max(a['y'] for a in prior) > max(24, em * 2)):
+                continue
+            prefix = render(tail[0]['chars'])
+            suffix = render(following['title_chars'])
+            if not _numbered_title(prefix) or _numbered_title(suffix) or _FRONT.fullmatch(suffix):
+                continue
+            if len(tail) > 3 or any(b['y'] - a['y'] > max(22, em * 1.8) for a, b in zip(tail, tail[1:])):
+                continue
+            following['title_lines'] = [f['chars'] for f in tail] + following['title_lines']
+            following['title_chars'] = [c for line in following['title_lines'] for c in line]
+            following['y'] = tail[0]['y']
+            following['column'] = col
+            following['left_edge'] = group[0]['left_edge']
+            following['cross_column'] = True
+            for fragment in tail:
+                fragments.remove(fragment)
     for fragment in sorted(fragments, key=lambda f: -f['y']):
         cs = fragment['chars']
         value = render(cs)
         x = min(c['bbox'][0] for c in cs if c['text'].strip())
-        possible = [a for a in anchors if .5 < a['y'] - fragment['y'] <= em * 2.15
-                    and a['left_edge'] - em * .5 <= x < a['right'] - em * 2]
+        col = next((i for i, group in enumerate(groups)
+                    if x <= max(a['right'] for a in group) + em * .7), len(groups) - 1)
+        early = fragment['y'] < first_y - max(19, em * 1.3)
+        possible = [a for a in anchors if a['column'] == col and not a.get('cross_column')
+                    and .5 < a['y'] - fragment['y'] <= max(22, em * 2.2)
+                    and a['left_edge'] - em <= x < a['right'] - em]
         next_entry = min(possible, key=lambda a: a['y'] - fragment['y']) if possible else None
         # A new numbered entry cannot swallow an unnumbered front-matter
         # heading. A continuation at a hanging indent can join its first line.
-        if (next_entry and not _HEADING.fullmatch(re.sub(r'\s', '', value))
-                and not _FRONT.fullmatch(value)
+        if (next_entry and not early and not _HEADING.fullmatch(re.sub(r'\s', '', value))
+                and not _FRONT.fullmatch(value) and not _ROOT.match(value) and not fragment['spanning']
                 and _depth(render(next_entry['title_chars'])) is None):
             next_entry['title_chars'] = cs + next_entry['title_chars']
             next_entry['title_lines'].insert(0, cs)
             next_entry['y'] = fragment['y']
             next_entry.setdefault('title_rows', []).insert(0, _box(cs))
             continue
-        first_y, last_y = min(a['y'] for a in anchors), max(a['y'] for a in anchors)
-        if (_HEADING.fullmatch(re.sub(r'\s', '', value)) or fragment['y'] < first_y - em * 2.2):
+        if _HEADING.fullmatch(re.sub(r'\s', '', value)):
+            role = 'header'
+        elif early and not (_FRONT.fullmatch(value) or _ROOT.match(value)):
             role = 'header'
         elif (fragment['y'] > last_y + em * .5
               and re.fullmatch(r'[·.\s]*(?:\d+|[IVXLCDMivxlcdm]+|[Ⅰ-Ⅻⅰ-ⅻ]+)[·.\s]*', value)):
             role = 'footer'
-        elif _FRONT.fullmatch(value):
+        elif _FRONT.fullmatch(value) or _ROOT.match(value):
             # An unpaginated printed entry is retained in its geometric order.
-            col = min(range(len(groups)), key=lambda i: abs(x - groups[i][0]['left_edge']))
             anchors.append({'title_chars': cs, 'leader_chars': [], 'page_chars': [],
                             'title_lines': [cs],
                             'column': col, 'left_edge': groups[col][0]['left_edge'],
-                            'y': fragment['y'], 'right': max(c['bbox'][2] for c in cs)})
+                            'y': fragment['y'], 'right': max(c['bbox'][2] for c in cs),
+                            'spanning': fragment['spanning']})
             continue
         else:
             role = 'unresolved'
             reviews.append({'reason': 'unpaired_contents_fragment', 'bbox': _box(cs), 'text': value})
-        col = min(range(len(groups)), key=lambda i: abs(x - groups[i][0]['left_edge']))
         extras.append({'role': role, 'text': value, 'bbox': _box(cs), 'y': fragment['y'], 'column': col,
                        'character_ids': [c['id'] for c in cs]})
     entries = []
-    for i, a in enumerate(sorted(anchors, key=lambda a: (a['column'], a['y']))):
+    dividers = sorted(a['y'] for a in anchors if a.get('spanning'))
+    def order(item):
+        y = item['y']
+        section = sum(boundary <= y for boundary in dividers)
+        return section, -1 if item.get('spanning') else item['column'], y
+
+    for i, a in enumerate(sorted(anchors, key=order)):
         title_chars = a['title_chars']
         title = _title(a['title_lines'], render)
         cs = title_chars + a['leader_chars'] + a['page_chars']
@@ -232,7 +319,8 @@ def reconstruct(lines: list[dict], render: Callable[[list[dict]], str]) -> dict 
                  'leader': ''.join(c['text'] for c in a['leader_chars']).strip(),
                  'page': render(a['page_chars']) if a['page_chars'] else '',
                  'column': a['column'], 'x': min((c['bbox'][0] for c in title_chars if c['text'].strip()), default=a['left_edge']),
-                 'y': a['y'], 'bbox': _box(cs),
+                 'y': a['y'], 'bbox': _box(cs), 'order': list(order(a)),
+                 'cross_column': a.get('cross_column', False),
                  'character_ids': [c['id'] for c in cs],
                  'fields': {name: {'character_ids': [c['id'] for c in group],
                                    'bbox': _box(group) if group else None}
@@ -264,7 +352,9 @@ def reconstruct(lines: list[dict], render: Callable[[list[dict]], str]) -> dict 
             e['level'] = max(0, semantic if semantic is not None else geometric)
             e['level_evidence'] = 'numbering_and_indentation' if semantic is not None else 'indentation'
     extras.sort(key=lambda e: (e['y'], e['bbox'][0]))
-    all_chars = [c for r in rows for c in r['chars']]
+    for extra in extras:
+        extra['order'] = list(order(extra))
+    all_chars = [c for r in rows + spanning for c in r['chars']]
     assigned = [i for e in entries + extras for i in e['character_ids']]
     required = Counter(c['id'] for c in all_chars if c['text'].strip())
     actual = Counter(i for i in assigned if i in required)
@@ -278,6 +368,44 @@ def reconstruct(lines: list[dict], render: Callable[[list[dict]], str]) -> dict 
                               [e['text'] for e in extras if e['role'] != 'header'])}
 
 
+def _numbered_title(text: str) -> bool:
+    return bool(re.match(r'^\d+(?:\s*[.．]\s*\d+)+(?:\s|[^\d.．])|^\d+[.．]\s', text))
+
+
+def link_page_continuation(previous: dict, following: dict, previous_page: int) -> None:
+    if not previous['entries'] or not following['entries']:
+        return
+    last = previous['entries'][-1]
+    first = following['entries'][0]
+    tails = [extra for extra in previous['extras'] if extra['role'] == 'unresolved'
+             and extra['column'] == last['column'] and extra['y'] > last['y']]
+    if (not tails or not _numbered_title(tails[0]['text']) or first['column'] != 0
+            or not first['page'] or _numbered_title(first['title']) or _depth(first['title']) is not None
+            or not first['title'] or first['y'] > 150
+            or tails[0]['y'] - last['y'] > 34 or len(tails) > 3
+            or any(b['y'] - a['y'] > 24 for a, b in zip(tails, tails[1:]))):
+        return
+    text = _join_title_parts([tail['text'] for tail in tails])
+    first['prefix'] = {'pdf_page': previous_page, 'text': text}
+    depth = _depth(text)
+    if depth is not None:
+        first['level'] = depth
+        first['level_evidence'] = 'continued_numbering'
+    for tail in tails:
+        tail['role'] = 'continuation'
+    previous['reviews'] = [review for review in previous['reviews']
+                           if not any(review['reason'] == 'unpaired_contents_fragment'
+                                      and review['bbox'] == tail['bbox'] for tail in tails)]
+
+
+def _join_title_parts(parts: list[str]) -> str:
+    text = ''
+    for part in parts:
+        space = text[-1:].isascii() and text[-1:].isalnum() and part[:1].isascii() and part[:1].isalnum()
+        text += (' ' if space else '') + part
+    return text
+
+
 def render_html(model: dict) -> str:
     """Two columns keep page labels attached; whitespace shows outline depth.
 
@@ -289,13 +417,17 @@ def render_html(model: dict) -> str:
         if extra['role'] == 'header':
             result.append('<p>' + html.escape(extra['text'], quote=False) + '</p>')
     result.append('<table class="pdf-toc">')
-    content = model['entries'] + [e for e in model['extras'] if e['role'] == 'unresolved']
-    for e in sorted(content, key=lambda e: (e['column'], e['y'])):
-        if e.get('role') == 'unresolved':
-            result.append('<tr data-toc-extra="unresolved"><td colspan="2">' +
+    content = model['entries'] + [e for e in model['extras'] if e['role'] in ('unresolved', 'continuation')]
+    for e in sorted(content, key=lambda e: e.get('order', [0, e['column'], e['y']])):
+        if e.get('role') in ('unresolved', 'continuation'):
+            result.append(f'<tr data-toc-extra="{e["role"]}"><td colspan="2">' +
                           html.escape(e['text'], quote=False) + '</td></tr>')
             continue
         title = '\u3000' * e['level'] + e['title_html']
+        if prefix := e.get('prefix'):
+            joined = _join_title_parts([prefix["text"], e["title"]])
+            text = html.escape(joined[:-len(e["title"])], quote=False)
+            title = '\u3000' * e['level'] + f'<span data-toc-prefix="{prefix["pdf_page"]}">{text}</span>' + e['title_html']
         if e['level'] == 0:
             title = '<strong>' + title + '</strong>'
         leader = ('<span data-toc-role="leader" data-source-text="' + html.escape(e['leader'], quote=True) + '"> … </span>') if e['leader'] else ''

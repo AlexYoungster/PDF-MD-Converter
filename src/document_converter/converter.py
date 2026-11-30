@@ -158,7 +158,7 @@ def convert_document(source: str | Path, output: str | Path | None = None, *, ov
             raise ConversionError("启用 OCR 需要安装可选依赖：pip install '.[ocr]'。") from exc
     output_path = Path(output).expanduser().resolve() if output else source_path.with_suffix(".md")
     if output_path.suffix.lower() != ".md":
-        output_path = output_path / (_slug(source_path.stem) + ".md")
+        output_path = output_path / source_path.with_suffix(".md").name
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path == source_path:
         raise ConversionError("输出 Markdown 不能覆盖输入文件。")
@@ -175,7 +175,7 @@ def convert_document(source: str | Path, output: str | Path | None = None, *, ov
     if existing and not overwrite:
         raise ConversionError("输出文件已存在；请明确设置 --overwrite：" + ", ".join(str(path) for path in existing))
 
-    stage = Path(tempfile.mkdtemp(prefix="." + output_path.stem + ".stage-", dir=output_path.parent))
+    stage = Path(tempfile.mkdtemp(prefix=".doc2md-stage-", dir=output_path.parent))
     backup = stage / "backup"
     backup.mkdir()
     started = time.time()

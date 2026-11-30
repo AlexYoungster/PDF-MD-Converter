@@ -201,6 +201,51 @@ def test_reordering_contents_rows_is_detected(tmp_path):
     assert any(f['kind'] == 'contents_order_difference' for f in check.findings)
 
 
+def test_short_leaders_and_titles_that_wrap_to_next_column():
+    p = GlyphPage()
+    for index in range(4):
+        y = 65 + index * 16
+        for x, right, title, number in [
+            (20, 230, f'1.{index + 1} Left', index + 10),
+            (280, 490, 'continued' if index == 0 else f'2.{index} Right', index + 20),
+        ]:
+            p.add(title, x + (10 if title == 'continued' else 0), y)
+            p.add('…', right - 35, y + .2)
+            p.add(str(number), right - 10, y + .2)
+    p.add('1.5 A long title', 20, 129)
+    entries = p.model()['entries']
+    assert [e['page'] for e in entries] == ['10', '11', '12', '13', '20', '21', '22', '23']
+    assert entries[4]['title'] == '1.5 A long title continued'
+    assert entries[4]['cross_column']
+
+
+def test_cross_page_title_keeps_page_local_evidence_and_detects_prefix_change(tmp_path):
+    source = tmp_path / 'continued.pdf'
+    with pymupdf.open() as doc:
+        for index in range(2):
+            page = doc.new_page(width=320, height=320)
+            for i in range(4):
+                y = 65 + i * 16
+                title = 'measurement methods' if (index, i) == (1, 0) else f'{index + 1}.{i + 1} Topic'
+                page.insert_text((45 if title == 'measurement methods' else 30, y), title)
+                page.insert_text((170, y), '........')
+                page.insert_text((275, y), str(20 + 4 * index + i))
+            if index == 0:
+                page.insert_text((30, 129), '1.5 Long title about')
+        doc.save(source)
+    result = convert_document(source, tmp_path / 'converted.md')
+    md = Path(result['markdown'])
+    text = md.read_text(encoding='utf-8')
+    assert '<span data-toc-prefix="1">1.5 Long title about </span>measurement methods' in text
+    checker, summary = inspect(source, md, tmp_path)
+    assert not summary['severity_counts'].get('error'), checker.findings
+    assert summary['source_characters'] == summary['converted_characters']
+    md.write_text(text.replace('title about </span>', 'title above </span>'), encoding='utf-8')
+    checker, summary = inspect(source, md, tmp_path)
+    assert not summary['pages_with_character_differences']
+    assert any(f['kind'] == 'contents_entry_difference' for f in checker.findings)
+
+
 def test_printed_volume_entries_never_become_volume_boundaries():
     md = '<a id="pdf-page-1"></a>\n<!-- PDF_PAGE:1 -->\n<!-- PRINTED_TOC -->\n<table><tr><td>第一卷</td></tr></table>\n<!-- /PRINTED_TOC -->\n---\n'
     assert volume_pages(md, 1) == []

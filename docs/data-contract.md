@@ -4,7 +4,11 @@
 
 ## 页、表和单元格
 
-Markdown 使用 `<a id="pdf-page-N"></a>` 和 `<!-- PDF_PAGE:N -->` 标识物理页。表格由 `<!-- TABLE:p00001-t01 -->` 标识。`row`、`column` 为从 0 开始的索引，`rowspan`、`colspan` 为真实跨度。坐标使用统一方向后的 PDF 点坐标，页面坐标系尺寸和旋转记录在 `coordinate_space`。
+Markdown 使用 `<a id="pdf-page-N"></a>` 和 `<!-- PDF_PAGE:N -->` 标识物理页。段落跨页衔接时，两者相邻，位于同一段行内。`audit.json` 的 `joined_page_boundaries` 记录续接处的后一页。表格由 `<!-- TABLE:p00001-t01 -->` 标识。`row`、`column` 为从 0 开始的索引，`rowspan`、`colspan` 为真实跨度。坐标使用统一方向后的 PDF 点坐标，页面坐标系尺寸和旋转记录在 `coordinate_space`。
+
+使用 `margin_filter` 的输出会按页保存 `omitted_margins`，记录过滤文字及位置。`native_characters` 统计原生字符，`omitted_margin_characters` 统计其中确认省略的页边文字，正文和表格字符另外计数。检查器重读原 PDF，按相同页边规则确定参与逐页比对的文字。
+
+插图通过 `<!-- FIGURE:p00001-f01 -->` 和紧接其后的 Markdown 图片引用定位。每页 `figures` 记录图像区域、含图注的裁切框 `clip`、像素密度和旋转角度。配对的原生图注也保存在图片替代文本中，检查器以原页图注字形和重新渲染的像素为依据校验。
 
 单元格 `text` 是可读表达。存在分数时，`source_text` 去除另行记账的派生括号、斜杠和加号，仅用于来源字符比对。`linear_text` 是带显式脚标关系的线性表示。各字段不能相互当成无条件等价的纯文本。
 
@@ -16,7 +20,9 @@ Markdown 使用 `<a id="pdf-page-N"></a>` 和 `<!-- PDF_PAGE:N -->` 标识物理
 
 长引导线在可读层显示 `…`，完整原字符保存在 leader 的 `data-source-text`。这项装饰缩排有明确来源，不应把显示省略号当作原标题内容。独立检查器将装饰来源字符纳入逻辑字符比对，并单独验证属性只能包含引导点/空白。报告中的转换字符数因此包括这些已归档的原始装饰字符，不等于屏幕上的可见字符数。
 
-每页 `printed_contents` 数组记录 `entries`、`extras`、`columns` 和 `reviews`。条目保存 `title`、`leader`、`page`、`level`、`level_evidence`、`column`、坐标、脚标，以及 `fields` 内各字段的字形 ID / 区域框。`extras` 保留页眉、页脚和未配对片段。`audit.json` 中的 `printed_contents_pages`、`printed_contents_entries` 记录印刷目录；原有 `toc_entries=0` 表示未提取 PDF 书签，两者不可混淆。
+每页 `printed_contents` 数组记录 `entries`、`extras`、`columns` 和 `reviews`。条目保存 `title`、`leader`、`page`、`level`、`level_evidence`、`column`、坐标、脚标，以及 `fields` 内各字段的字形 ID / 区域框。`extras` 记录目录标题、未配对片段，以及证据不足而保留的页边文字。`audit.json` 中的 `printed_contents_pages`、`printed_contents_entries` 记录印刷目录。原有 `toc_entries=0` 表示未提取 PDF 书签。
+
+`order` 记录通栏分段、栏序和行序。`cross_column` 标记标题从上一栏接续的条目，标题字段仍可追溯到同一 PDF 页的所有字形。跨页标题在续页补齐显示，`prefix` 和 HTML 的 `data-toc-prefix` 记录前一物理页及标题前半段。前半段仍按原页计入字符校验。
 
 下游读取目录应按字段提取标题和印刷页码，不必解析长引导点。印刷页码可为罗马数字、带前缀的页码或页码区间，不强制转换为整数，也不直接当作 PDF 物理页索引。
 

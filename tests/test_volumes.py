@@ -114,7 +114,7 @@ def test_split_error_or_commit_failure_preserves_previous_bundle(tmp_path: Path)
         original_rename = Path.rename
 
         def fail_last_commit(path, target):
-            if path.name == "book_volumes" and path.parent.name.startswith(".book.stage-"):
+            if path.name == "book_volumes" and path.parent.name.startswith(".doc2md-stage-"):
                 raise OSError("commit interrupted")
             return original_rename(path, target)
 
@@ -163,7 +163,7 @@ def test_windows_open_volume_directory_can_commit_and_rollback(tmp_path: Path) -
                 assert before[path] == after[path]
 
         def fail_second_volume(path, target):
-            if path.parent.name == "book_volumes" and path.name == "book_第2卷.md" and path.parent.parent.name.startswith(".book.stage-"):
+            if path.parent.name == "book_volumes" and path.name == "book_第2卷.md" and path.parent.parent.name.startswith(".doc2md-stage-"):
                 raise OSError("Commit interrupted")
             return locked_folder(path, target)
 

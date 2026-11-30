@@ -27,10 +27,12 @@ import unicodedata
 import pymupdf
 from bs4 import BeautifulSoup
 from .math_witness import read_cell, verify_fraction, unclaimed_fraction_bars
+from .page_margins import detect_margins, margin_exclusions
+from .page_markers import inspection_markers, page_number
+from .pdf_figures import FIGURE, is_bitmap_rule
 from .script_witness import read_scripts, verify_script, uncovered_candidates
 
 VERSION = "1.2.0"
-PAGE = re.compile(r'(?m)^<!-- PDF_PAGE:(\d+) -->[ \t]*$')
 TABLE = re.compile(r'(?m)^<!-- TABLE:([^>\s]+) -->[ \t]*$')
 IMAGE = re.compile(r'!\[[^\]\n]*\]\(([^\n]+?)\)')
 # Only presentation aliases: no traditional/simplified folding, fuzzy glyph
@@ -90,6 +92,7 @@ class MarkdownPage:
     content: str
     regions: list[Region]
     images: list[str]
+    figures: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def visible(value: str) -> str:
@@ -101,14 +104,23 @@ def visible(value: str) -> str:
 
 
 def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
-    anchors = list(PAGE.finditer(text))
+    anchors = inspection_markers(text)
     result = []
     for i, anchor in enumerate(anchors):
         end = anchors[i + 1].start() if i + 1 < len(anchors) else len(text)
         raw = text[anchor.end():end]
-        # The next page's <a> and final generated validation footer are metadata.
-        raw = re.split(r'(?m)^## 转换校验\s*$', raw, maxsplit=1)[0]
+        # Strip the validation footer from older generated bundles.
+        raw = re.split(r'(?m)^---[ \t]*\n\s*## 转换校验[ \t]*$', raw, maxsplit=1)[0]
         regions: list[Region] = []
+        figure_refs = []
+        figure_spans = []
+        for marker in FIGURE.finditer(raw):
+            ident, alt, image = marker.groups()
+            alt = html.unescape(alt)
+            figure_refs.append((ident, alt, image))
+            if alt != '原页插图':
+                regions.append(Region(alt, anchor.end() + marker.start(), anchor.end() + marker.end()))
+            figure_spans.append(marker.span())
         table_spans = []
         for marker in TABLE.finditer(raw):
             close = raw.find('</details>', marker.end())
@@ -158,9 +170,11 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                                               display[label.end():], fractions, math_errors, scripts, script_errors))
         # Mask only known wrappers; preserve arbitrary source text/ASCII symbols.
         body = list(raw)
-        for lo, hi in table_spans:
+        for lo, hi in table_spans + figure_spans:
             body[lo:hi] = ' ' * (hi - lo)
         body = ''.join(body)
+        body = re.sub(r'(?ms)^<details>\n<summary>OCR 候选文本（需对照原页）</summary>\n.*?^</details>[ \t]*$',
+                      lambda match: ' ' * len(match[0]), body)
         contents = list(re.finditer(r'(?ms)^<!-- PRINTED_TOC -->\n(.*?)\n<!-- /PRINTED_TOC -->[ \t]*$', body))
         for match in contents:
             for token in re.finditer(r'<tr\b[^>]*>.*?</tr>|<p\b[^>]*>.*?</p>', match[1], re.S):
@@ -168,10 +182,16 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                 row = node.find('tr')
                 lo = anchor.end() + match.start(1) + token.start()
                 hi = anchor.end() + match.start(1) + token.end()
-                if row is None or row.get('data-toc-extra') == 'unresolved':
+                if row is None or row.get('data-toc-extra') in ('unresolved', 'continuation'):
                     regions.append(Region(node.get_text(), lo, hi))
                     continue
                 fields = {role: row.find(attrs={'data-toc-role': role}) for role in ('title', 'leader', 'page')}
+                display_text = row.get_text()
+                prefix = row.find(attrs={'data-toc-prefix': True})
+                prefix_text, prefix_page = ('', None)
+                if prefix:
+                    prefix_text, prefix_page = prefix.get_text(), prefix['data-toc-prefix']
+                    prefix.extract()
                 title = fields['title'].get_text() if fields['title'] else ''
                 page_label = fields['page'].get_text() if fields['page'] else ''
                 leader = fields['leader'].get('data-source-text', '') if fields['leader'] else ''
@@ -182,10 +202,11 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                         or fields['leader'] and display_leader.strip() != '…'):
                     errors.append('invalid contents fields or unexpected visible text')
                 regions.append(Region(title + leader + page_label, lo, hi,
-                                      display_text=row.get_text(), scripts=scripts, script_errors=errors,
+                                      display_text=display_text, scripts=scripts, script_errors=errors,
                                       toc_id=row.get('data-toc-id', ''),
                                       toc_fields={'title': title, 'leader': leader, 'page': page_label,
-                                                  'level': row.get('data-toc-level'), 'column': row.get('data-toc-column')}))
+                                                  'level': row.get('data-toc-level'), 'column': row.get('data-toc-column'),
+                                                  'prefix': prefix_text, 'prefix_page': prefix_page}))
         for match in reversed(contents):
             body = body[:match.start()]+' '*(match.end()-match.start())+body[match.end():]
         semantic = list(re.finditer(r'(?ms)^<!-- BODY_SCRIPT:([^>\s]+) -->\n(.*?)\n<!-- /BODY_SCRIPT -->[ \t]*$', body))
@@ -210,8 +231,9 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                 regions.append(Region(value, anchor.end() + offset, anchor.end() + offset + len(line)))
             offset += len(line)
         regions.sort(key=lambda r: r.start)
-        result.append(MarkdownPage(int(anchor[1]), anchor.start(), end, raw, regions, IMAGE.findall(raw)))
-    return result, [int(m[1]) for m in anchors]
+        result.append(MarkdownPage(page_number(anchor), anchor.start(), end, raw, regions,
+                                   IMAGE.findall(raw), figure_refs))
+    return result, [page_number(m) for m in anchors]
 
 
 def glyphs(page: pymupdf.Page) -> list[dict]:
@@ -352,14 +374,17 @@ class Inspector:
         audit_path = markdown.with_suffix('.audit.json')
         if audit_path.exists():
             self.audit = json.loads(audit_path.read_text(encoding='utf-8'))
-        structure_path = markdown.parent / (markdown.stem + '_assets') / 'structure.jsonl'
-        if structure_path.exists():
+        structure_link = self.audit.get('structure_asset', f'{markdown.stem}_assets/structure.jsonl')
+        structure_path = self.resolve_asset(structure_link)
+        if structure_path and structure_path.is_file():
             with structure_path.open(encoding='utf-8') as stream:
                 for line in stream:
                     record = json.loads(line)
                     if record['pdf_page'] in self.structures:
                         self.add('structure_duplicate_page', 'error', record['pdf_page'], '结构记录页码重复')
                     self.structures[record['pdf_page']] = record
+        elif self.audit.get('structure_asset'):
+            self.add('missing_structure', 'error', None, '转换审计记录引用的逐页结构文件缺失', asset=structure_link)
 
     def add(self, kind: str, severity: str, page: int | None, reason: str, *, region: Region | None = None,
             source: str = '', converted: str = '', bbox: list | None = None, **extra):
@@ -473,7 +498,7 @@ class Inspector:
             seen.add(r.toc_id)
             if saved:
                 self.contents_entry_checks += 1
-                order.append((saved['column'], saved['y']))
+                order.append(tuple(saved.get('order', [0, saved['column'], saved['y']])))
                 selected = {}
                 for name in ('title', 'leader', 'page'):
                     field = saved['fields'][name]
@@ -491,6 +516,16 @@ class Inspector:
                         issues.append(f'{name}: source glyph outside recorded geometry')
                 if r.toc_fields['level'] != str(saved['level']) or r.toc_fields['column'] != str(saved['column']):
                     issues.append('contents level or column differs from saved geometry')
+                prefix = saved.get('prefix', {})
+                if (canonical(r.toc_fields.get('prefix', '')) != canonical(prefix.get('text', ''))
+                        or r.toc_fields.get('prefix_page') != (str(prefix['pdf_page']) if prefix else None)):
+                    issues.append('cross-page title prefix differs from source continuation')
+                if prefix:
+                    previous = self.structures.get(page - 1, {}).get('printed_contents', [])
+                    witness = ''.join(extra['text'] for model in previous for extra in model['extras']
+                                      if extra['role'] == 'continuation')
+                    if prefix['pdf_page'] != page - 1 or canonical(witness) != canonical(prefix['text']):
+                        issues.append('cross-page title has no matching prior fragment')
                 if r.toc_fields['leader'] and not re.fullmatch(r'[.…·．\s]+', r.toc_fields['leader']):
                     issues.append('non-decorative content hidden in leader metadata')
                 self.contents_leader_characters += len(compact(r.toc_fields['leader']))
@@ -633,6 +668,9 @@ class Inspector:
                 self.add('structure_coordinate_mismatch', 'error', number, '保存的表格坐标系与原 PDF 归一化页面不一致')
                 structure = None
         if structure:
+            self.check_figures(page, chars, md, structure.get('figures', []), verify_images)
+            if 'omitted_margin_images' in structure:
+                self.page_metrics[-1]['uncovered_source_images'] = self.check_source_images(page, md, structure)
             drawings = page.get_drawings() if cell_regions else []
             for table in structure.get('tables', []):
                 # A grid edge can isolate a script from its base. Per-cell
@@ -699,6 +737,63 @@ class Inspector:
             return None
         return (self.markdown.parent / unquote(parts.path)).resolve()
 
+    def check_source_images(self, page, md, structure):
+        if any('/pages/' in link and (path := self.resolve_asset(link)) and path.is_file()
+               for link in md.images):
+            return 0
+        links = set(md.images)
+        covers = [pymupdf.Rect(item['clip']) for item in structure['figures'] if item['image'] in links]
+        covers.extend(pymupdf.Rect(item['bbox']) + (-2, -2, 2, 2) for item in structure['tables']
+                      if item.get('image') in links)
+        covers.extend(pymupdf.Rect(box) for box in structure['omitted_margin_images'])
+        missing = 0
+        for image in page.get_image_info():
+            box = pymupdf.Rect(image['bbox']) & page.rect
+            if (box.is_empty or is_bitmap_rule(box, image['width'], image['height'])
+                    or any((box & region).get_area() >= .98 * box.get_area() for region in covers)):
+                continue
+            missing += 1
+            self.add('source_image_not_covered', 'error', md.number, '原 PDF 位图区未被插图、表格图或原页图覆盖',
+                     bbox=list(box))
+        return missing
+
+    def check_figures(self, page, chars, md, figures, verify_images):
+        expected = [(f['id'], f.get('caption', '原页插图'), f['image']) for f in figures]
+        if md.figures != expected:
+            self.add('figure_reference_difference', 'error', md.number, '插图、图注或 Markdown 引用顺序与结构记录不同',
+                     expected=expected, actual=md.figures)
+        by_id = {c['id']: c for c in chars}
+        for figure in figures:
+            caption = figure.get('caption')
+            clip = pymupdf.Rect(figure['clip'])
+            if caption:
+                ids = figure['caption_character_ids']
+                witness = [by_id[i] for i in ids if i in by_id]
+                actual = ''.join(c['text'] for c in witness)
+                box = pymupdf.Rect(figure['caption_bbox'])
+                if (not clip.contains(box) or len(ids) != len(witness)
+                        or any(not (box + (-.01, -.01, .01, .01)).contains(pymupdf.Rect(c['bbox']))
+                               for c in witness if c['text'].strip())
+                        or Counter(canonical(actual)) != Counter(canonical(caption))):
+                    self.add('figure_caption_difference', 'error', md.number, '插图裁切未完整包含原图注或图注文字不同',
+                             source=actual, converted=caption, bbox=list(box), figure_id=figure['id'])
+            if not verify_images:
+                continue
+            path = self.resolve_asset(figure['image'])
+            if path is None or not path.is_file():
+                continue  # Missing referenced assets are checked per page.
+            from PIL import Image, ImageChops
+            scale = figure['image_dpi'] / 72
+            matrix = pymupdf.Matrix(scale, scale).prerotate(figure['rotation'])
+            pix = page.get_pixmap(matrix=matrix, clip=clip, alpha=False)
+            reference = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+            with Image.open(path) as stored:
+                actual = stored.convert('RGB')
+            self.image_checks += 1
+            if reference.size != actual.size or ImageChops.difference(reference, actual).getbbox():
+                self.add('figure_image_difference', 'error', md.number, '插图和图注像素与原 PDF 裁切不同',
+                         asset=figure['image'], bbox=list(clip), figure_id=figure['id'])
+
     def check_table_image(self, page: pymupdf.Page, table: dict, number: int):
         from PIL import Image, ImageChops, ImageDraw
         link = table.get('original_image') or table.get('image')
@@ -751,7 +846,7 @@ class Inspector:
             if error > 4:
                 self.add('page_image_difference', 'error', number, '原页图与原 PDF 存在超出 JPEG 压缩容差的差异', asset=str(path), mean_absolute_error=error)
 
-    def optical_review(self, doc, pages, selected, dpi):
+    def optical_review(self, doc, pages, selected, dpi, margins):
         """Independent raster witness; disagreements never auto-correct the MD."""
         import numpy as np
         try:
@@ -771,6 +866,11 @@ class Inspector:
             cached = cache / key
             try:
                 with oriented(doc, number - 1) as (page, chars, angle):
+                    original = doc[number - 1]
+                    _, margin_evidence = margin_exclusions(
+                        chars, margins.get(number, []), original.cropbox.width, original.cropbox.height,
+                        angle, [t['bbox'] for t in self.structures.get(number, {}).get('tables', [])])
+                    margin_boxes = [pymupdf.Rect(box) for row in margin_evidence for box in row['bboxes']]
                     if cached.exists():
                         data = json.loads(cached.read_text(encoding='utf-8'))
                         if data.get('source_sha256') != self.source_hash:
@@ -796,6 +896,9 @@ class Inspector:
                         if token['confidence'] < .96 or len(needle) < 5 or needle in target:
                             continue
                         b = token['bbox']
+                        center = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                        if any(center in box for box in margin_boxes):
+                            continue
                         local = [c for c in chars if b[0] - 2 <= (c['bbox'][0] + c['bbox'][2]) / 2 <= b[2] + 2
                                  and b[1] - 2 <= (c['bbox'][1] + c['bbox'][3]) / 2 <= b[3] + 2]
                         candidates.append(token | {'native_text_in_region': ''.join(c['text'] for c in local)})
@@ -881,13 +984,25 @@ class Inspector:
             valid_pages = [p for p in pages if 1 <= p.number <= len(doc)]
             if page_limit:
                 valid_pages = valid_pages[:page_limit]
+            margins = detect_margins(doc) if self.audit.get('margin_filter') else {}
             for i, md in enumerate(valid_pages):
                 try:
                     with oriented(doc, md.number - 1) as (page, chars, angle):
-                        self.check_page(page, chars, md, angle, verify_images)
+                        original = doc[md.number - 1]
+                        record = self.structures.get(md.number, {})
+                        excluded, _ = margin_exclusions(
+                            chars, margins.get(md.number, []), original.cropbox.width, original.cropbox.height,
+                            angle, [t['bbox'] for t in record.get('tables', [])])
+                        retained = [c for c in chars if c['id'] not in excluded]
+                        self.check_page(page, retained, md, angle, verify_images)
+                        self.page_metrics[-1]['omitted_margin_characters'] = sum(
+                            len(compact(c['text'])) for c in chars if c['id'] in excluded)
                 except Exception as exc:
                     self.add('page_check_failed', 'error', md.number, f'该页校验未完成：{type(exc).__name__}: {exc}')
                 if (i + 1) % 50 == 0 or i + 1 == len(valid_pages):
+                    # Keep decoded images from earlier pages from accumulating
+                    # during pixel checks on large PDFs.
+                    pymupdf.TOOLS.store_shrink(100)
                     print(f'fidelity: {i + 1}/{len(valid_pages)} pages; {len(self.findings)} findings; {self.image_checks} image checks',
                           file=sys.stderr, flush=True)
             optical = []
@@ -904,7 +1019,7 @@ class Inspector:
                     selected += [f['pdf_page'] for f in self.findings if f.get('pdf_page') in eligible
                                  and f['kind'] in {'cell_content_difference', 'body_content_difference'}][:8]
                     selected = sorted(set(selected))
-                optical = self.optical_review(doc, valid_pages, selected, ocr_dpi)
+                optical = self.optical_review(doc, valid_pages, selected, ocr_dpi, margins)
             if review_file:
                 self.apply_reviews(review_file)
             self.evidence(doc, evidence_limit)
@@ -936,6 +1051,8 @@ class Inspector:
                                                          if p['missing_characters'] or p['extra_characters']],
                    'source_characters': sum(p['source_characters'] for p in self.page_metrics),
                    'converted_characters': sum(p['converted_characters'] for p in self.page_metrics),
+                   'omitted_margin_characters': sum(p.get('omitted_margin_characters', 0) for p in self.page_metrics),
+                   'uncovered_source_images': sum(p.get('uncovered_source_images', 0) for p in self.page_metrics),
                    'converted_character_scope': 'source_glyphs_including_contents_leader_metadata_excluding_derived_fraction_notation',
                    'seconds': round(time.monotonic() - start, 3),
                    'complete_text_layer_check': len(self.page_metrics) == total_pages and numbers == expected

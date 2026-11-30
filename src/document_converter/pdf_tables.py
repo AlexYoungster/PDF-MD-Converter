@@ -15,6 +15,7 @@ from statistics import median
 from typing import Any
 from .units import cell_unit, unit_html
 from .fraction_layout import detect_fractions, atomic_glyphs, cell_layout, fraction_html
+from .pdf_figures import CAPTION
 
 import pymupdf
 
@@ -512,47 +513,65 @@ def body_blocks(chars: list[dict], excluded: set[int],
     lines.sort(key=lambda line: (round(line["y"], 2), line["x"]))
     left_edge = min((line["x"] for line in lines), default=0.0)
     common_size = median(line["size"] for line in lines) if lines else 12.0
-    caption_re = re.compile(r"^\s*图\s*([\d]+(?:[-－][\d]+)+)\s+\S")
     top_y = min((line["y"] for line in lines), default=0.0)
     top_band = [line for line in lines if abs(line["y"] - top_y) <= max(2.0, common_size * .12)]
     header_titles = [line for line in top_band if len(line["text"].strip()) > 8
-                     and line["x"] > left_edge + common_size * 4]
+                     and line["x"] > left_edge + common_size * 4
+                     and not CAPTION.match(line["text"])]
     header_lines = []
     if header_titles:
         title = max(header_titles, key=lambda line: len(line["text"]))
         header_lines = [line for line in top_band
                         if line is title or line["text"].strip().isdigit()]
         lines = [line for line in lines if line not in header_lines]
-    caption_starts = [line for line in lines if caption_re.match(line["text"])]
+    caption_starts = [line for line in lines if CAPTION.match(line["text"])]
     caption_continuations: set[tuple[int, int]] = set()
     captions = []
+    subcaption_re = re.compile(r"^(?:[（(]\s*[a-z]\s*[）)]|[a-z]\s*[）)])", re.I)
     for start in caption_starts:
-        match = caption_re.match(start["text"])
         caption = dict(start)
-        caption["figure_id"] = match[1].replace("－", "-")
         caption["ids"] = list(start["ids"])
         caption["_end_y"] = start["y"]
+        subcaptions = False
+        previous = start
         for continuation in lines:
             key = (continuation["block"], continuation["line"])
             if key == (start["block"], start["line"]) or key in caption_continuations:
                 continue
-            if (continuation["block"] == start["block"]
-                    and start["line"] < continuation["line"] <= start["line"] + 2
-                    and continuation["y"] - start["y"] <= common_size * 2.2
-                    and abs(continuation["x"] - start["x"]) <= common_size):
-                if caption_re.match(continuation["text"]):
-                    continue
-                left, right = caption["text"].rstrip(), continuation["text"].lstrip()
-                caption["text"] = left + (" " if left[-1:].isascii() and left[-1:].isalnum()
-                                          and right[:1].isascii() and right[:1].isalnum() else "") + right
-                caption["ids"].extend(continuation["ids"])
-                caption["_end_y"] = continuation["y"]
-                caption_continuations.add(key)
+            center = (start["x"] + start["right"]) / 2
+            continuation_center = (continuation["x"] + continuation["right"]) / 2
+            width = start["right"] - start["x"]
+            continuation_width = continuation["right"] - continuation["x"]
+            centered = abs(center - continuation_center) <= start["size"] * .4
+            same_block = continuation["block"] == start["block"]
+            gap = continuation["y"] - previous["y"]
+            if (not previous["size"] * .45 < gap <= previous["size"] * 1.58
+                    or CAPTION.match(continuation["text"])
+                    or re.match(r"^(?:表\s*\d|[·•.\s]*\d{1,4}[·•.\s]*$)", continuation["text"])):
+                continue
+            label = subcaption_re.match(continuation["text"])
+            if label or subcaptions:
+                aligned = centered and continuation_width <= width * 1.18 and continuation["size"] <= start["size"] * 1.03
+            elif same_block:
+                aligned = ((centered and continuation_width <= width * 1.05)
+                           or abs(continuation["x"] - start["x"]) <= start["size"])
+            else:
+                aligned = centered and continuation_width <= width * .9
+            if not aligned or not start["line"] < continuation["line"] <= previous["line"] + 3:
+                continue
+            left, right = caption["text"].rstrip(), continuation["text"].lstrip()
+            caption["text"] = left + (" " if left[-1:].isascii() and right[:1].isascii() else "") + right
+            caption["ids"].extend(continuation["ids"])
+            caption["_end_y"] = continuation["y"]
+            caption_continuations.add(key)
+            subcaptions = subcaptions or bool(label)
+            previous = continuation
         captions.append(caption)
     flow = [line for line in lines
             if (line["block"], line["line"]) not in caption_continuations
-            and not caption_re.match(line["text"])]
+            and not CAPTION.match(line["text"])]
     left_edge = min((line["x"] for line in flow), default=left_edge)
+    right_edge = max((line["right"] for line in flow), default=left_edge)
     common_size = median(line["size"] for line in flow) if flow else common_size
     heading_re = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.\s*[\u4e00-\u9fff]|\d+(?:\.\d+)+\s+\S|第\s*[一二三四五六七八九十百千零〇\d]+\s*[卷篇章节])")
     item_re = re.compile(r"(?:[（(]\s*\d+\s*[）)]|\d+\s*[）)]|[A-Za-z][.．、]\s+|[①-⑳㉑-㉟㊱-㊿]|(?:注[:：]\s*)?\d+[.．、]\s+(?=\D)|方法\s*\d+\s*[:：])")
@@ -617,12 +636,18 @@ def body_blocks(chars: list[dict], excluded: set[int],
             if current is None:
                 current = {"y": line["y"], "x": line["x"], "text": value,
                            "character_ids": list(ids), "_last_y": line["y"],
-                           "_end_y": line["y"], "_block": line["block"], "_size": line["size"]}
+                           "_end_y": line["y"], "_block": line["block"], "_size": line["size"],
+                           "page_flow": None if is_heading or is_item or displayed_formula else
+                           {"first_x": line["x"], "last_y": line["y"],
+                            "last_right": line["right"], "size": line["size"],
+                            "left_edge": left_edge, "right_edge": right_edge}}
             else:
                 current["text"] = join_text(current["text"], value)
                 current["character_ids"].extend(ids)
                 current["_last_y"] = line["y"]
                 current["_end_y"] = line["y"]
+                if current["page_flow"]:
+                    current["page_flow"].update(last_y=line["y"], last_right=line["right"])
             if segment_index < len(segments) - 1:
                 flush()
             if is_heading or displayed_formula:
@@ -637,7 +662,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
     # figure column cannot interrupt a wrapped sentence in the prose column.
     for caption in captions:
         content_positions = [i for i, paragraph in enumerate(paragraphs)
-                              if not paragraph.get("_caption")]
+                              if not paragraph.get("figure_caption")]
         if content_positions:
             nearest = min(content_positions, key=lambda i: max(
                 paragraphs[i]["y"] - caption["y"],
@@ -654,7 +679,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
         paragraphs.insert(position, {"y": caption_y, "x": caption["x"],
                                      "text": caption["text"],
                                      "character_ids": caption["ids"],
-                                     "_end_y": caption["_end_y"], "_caption": True})
+                                     "_end_y": caption["_end_y"], "figure_caption": True})
 
     if header_lines:
         header_lines.sort(key=lambda line: line["x"])

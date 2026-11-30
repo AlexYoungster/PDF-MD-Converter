@@ -6,12 +6,13 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 
+from .page_markers import PAGE_MARKER, page_number
+
 
 class VolumeError(ValueError):
     """The available printed headings do not establish safe volume boundaries."""
 
 
-_PAGE = re.compile(r'(?m)^<a id="pdf-page-(\d+)"></a>\r?\n<!-- PDF_PAGE:\1 -->')
 _VOLUME = re.compile(r"^第\s*([0-9零〇一二两三四五六七八九十百千]+)\s*卷\s*(.*?)$")
 
 
@@ -30,8 +31,8 @@ def _number(value: str) -> int:
 
 
 def _pages(markdown: str, expected_pages: int) -> list[re.Match]:
-    pages = list(_PAGE.finditer(markdown))
-    if [int(page[1]) for page in pages] != list(range(1, expected_pages + 1)) or not pages:
+    pages = list(PAGE_MARKER.finditer(markdown))
+    if [page_number(page) for page in pages] != list(range(1, expected_pages + 1)) or not pages:
         raise VolumeError("PDF 页锚必须从 1 开始完整连续，拒绝分卷以避免漏页或重复。")
     return pages
 
@@ -129,7 +130,7 @@ def volume_pages(markdown: str, expected_pages: int) -> list[dict]:
             number = _number(match[1])
             if number < 1:
                 raise VolumeError("印刷卷号必须为正整数。")
-            found.append({"volume": number, "title_page": int(page[1]), "title": title})
+            found.append({"volume": number, "title_page": page_number(page), "title": title})
             break
     if not found:
         return []
@@ -153,7 +154,7 @@ def write_volumes(markdown: str, expected_pages: int, destination: Path,
     volumes = volume_pages(markdown, expected_pages)
     if not volumes:
         return []
-    offsets = {int(page[1]): page.start() for page in _pages(markdown, expected_pages)}
+    offsets = {page_number(page): page.start() for page in _pages(markdown, expected_pages)}
     pieces = []
     for index, volume in enumerate(volumes):
         start = offsets[volume["start_page"]] if index else 0
@@ -163,8 +164,7 @@ def write_volumes(markdown: str, expected_pages: int, destination: Path,
     if "".join(pieces) != markdown:
         raise VolumeError("分卷内容校验失败：原文存在遗漏或重复。")
     destination.mkdir(parents=True, exist_ok=False)
-    # All generated page links currently point at the source PDF. Preserve any
-    # additional Markdown page links, including cross-volume destinations.
+    # Preserve internal page links, including cross-volume destinations.
     owners = {page: index for index, volume in enumerate(volumes)
               for page in range(volume["start_page"], volume["end_page"] + 1)}
     for index, (volume, part) in enumerate(zip(volumes, pieces)):

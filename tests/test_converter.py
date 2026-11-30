@@ -30,7 +30,8 @@ def test_pdf_bundle_ignores_bookmarks_and_preserves_source(tmp_path: Path) -> No
     assert "Chapter One" in markdown
     assert "Paragraph two keeps its line break" in markdown
     assert "Unresolved bookmark" not in markdown
-    assert "PDF 书签不参与转换" in markdown
+    assert "原始 PDF" not in markdown
+    assert "## 转换校验" not in markdown
     assert "pdf-page-1" in markdown
     assert (Path(result["assets"]) / ("source_" + source.name)).exists()
     assert '"pdf_pages": 1' in audit
@@ -373,3 +374,78 @@ def test_pdf_conversion_writes_complete_and_volume_markdowns_atomically(tmp_path
     index = (volume_dir / "README.md").read_text(encoding="utf-8")
     from urllib.parse import unquote
     assert "完整全文" in index and all(path.name in unquote(index) for path in pieces)
+def test_pdf_joins_prose_and_preserves_content_near_page_edges(tmp_path: Path) -> None:
+    from document_converter.fidelity import Inspector, parse_markdown
+
+    source = tmp_path / "margins.pdf"
+    with pymupdf.open() as doc:
+        for i in range(1, 5):
+            page = doc.new_page(width=520, height=600)
+            page.insert_text((35 if i % 2 else 375, 23),
+                             "Running odd title" if i % 2 else "Running even title", fontsize=8)
+            page.insert_text((40, 52), {1: "Same words in the body.",
+                                       2: "the second page, so the reader can follow the sentence.",
+                                       3: "Same words in the body.",
+                                       4: "A new section begins here."}[i])
+            if i == 1:
+                page.insert_text((40, 503), "Following a sequence of checks, the same sentence continues on")
+            else:
+                page.insert_text((40, 90), f"Body content for print layout {i}.")
+                page.insert_text((40, 545), "Note: Use the recorded calibration setting.", fontsize=8)
+                if i == 4:
+                    page.insert_text((40, 130), "Running odd title")
+            x = 38 if i % 2 else 461
+            label = f"( {i + 10} )"
+            page.insert_text((x, 576), label, fontsize=8)
+        doc.save(source)
+
+    result = convert_document(source, tmp_path / "out.md")
+    path = Path(result["markdown"])
+    markdown = path.read_text(encoding="utf-8")
+    assert markdown.count("Running odd title") == 1 and "Running even title" not in markdown
+    assert "( 11 )" not in markdown and "( 14 )" not in markdown
+    assert markdown.count("Same words in the body.") == 2
+    assert markdown.count("Note: Use the recorded calibration setting.") == 3
+    assert all(line != "---" for line in markdown.splitlines())
+    inline_anchor = '<a id="pdf-page-2"></a><!-- PDF_PAGE:2 -->'
+    assert f"continues on {inline_anchor}the second page" in markdown
+    assert "A new section begins here." in markdown
+    pages, numbers = parse_markdown(markdown)
+    assert numbers == [1, 2, 3, 4]
+    assert pages[0].regions[-1].text.rstrip().endswith("continues on")
+    assert pages[1].regions[0].text.startswith("the second page")
+    report = Inspector(source, path, tmp_path / "check").run(
+        ocr="none", verify_images=False, evidence_limit=0)
+    assert not report["severity_counts"].get("error")
+    audit = json.loads(Path(result["audit"]).read_text(encoding="utf-8"))
+    assert audit["joined_page_boundaries"] == [2]
+    assert audit["omitted_margin_characters"] == report["omitted_margin_characters"] > 0
+
+
+def test_ocr_candidates_omit_running_text_keep_nearby_notes(tmp_path: Path) -> None:
+    from document_converter.fidelity import fingerprint, parse_markdown
+    from document_converter.pdf_document import convert_pdf
+
+    source = tmp_path / "scan.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            doc.new_page(width=300, height=400)
+        doc.save(source)
+
+    def recognized(_doc, page_number, _dpi):
+        return [
+            {"text": "Company running header", "bbox": [25, 14, 156, 24]},
+            {"text": f"Body text on page {page_number}.", "bbox": [25, 44, 189, 56]},
+            {"text": "Note: Retain this detail.", "bbox": [25, 334, 172, 346]},
+            {"text": f"Page {page_number}", "bbox": [238, 367, 275, 379]},
+        ], None
+
+    markdown, audit = convert_pdf(
+        source, tmp_path, "scan_assets", copy_source=False, render_pages=False,
+        render_dpi=72, ocr_mode="auto", ocr_dpi=72, slug=str, sha256=fingerprint, ocr=recognized)
+    assert "Company running header" not in markdown
+    assert "Page 1" not in markdown and "Page 2" not in markdown
+    assert markdown.count("Note: Retain this detail.") == 2
+    assert audit["ocr_pages"] == [1, 2]
+    pages, _ = parse_markdown(markdown)
+    assert all(not page.regions for page in pages)
