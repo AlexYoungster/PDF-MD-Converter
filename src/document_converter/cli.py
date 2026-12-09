@@ -22,6 +22,8 @@ def main() -> int:
     parser.add_argument("--ocr", choices=["none", "auto", "all"], default="none",
                         help="OCR 模式；auto 处理文本少于 80 字的 PDF 页，OCR 输出明确标记为候选文本")
     parser.add_argument("--ocr-dpi", type=int, default=200, help="OCR 渲染分辨率，默认 200 DPI")
+    parser.add_argument("--pages", help="只转换指定的原始 PDF 页，如 246,594-596")
+    parser.add_argument("--table-review", type=Path, help="与原书 SHA-256 绑定的表格复核标注 JSON")
     parser.add_argument("--no-toc", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.render_dpi < 36 or args.render_dpi > 600 or args.ocr_dpi < 36 or args.ocr_dpi > 600:
@@ -29,7 +31,8 @@ def main() -> int:
     try:
         result = convert_document(args.input, args.output, overwrite=args.overwrite,
                                   render_pages=args.render_pages, render_dpi=args.render_dpi,
-                                  ocr=args.ocr, ocr_dpi=args.ocr_dpi, include_toc=False)
+                                  ocr=args.ocr, ocr_dpi=args.ocr_dpi, include_toc=False,
+                                  pages=args.pages, table_review=args.table_review)
     except (ConversionError, RuntimeError, OSError, ValueError) as exc:
         print(f"doc2md: {exc}", file=sys.stderr)
         return 2

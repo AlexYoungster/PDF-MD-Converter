@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 import unicodedata
 
 from .glyph_layout import table_layout, script_html, script_value, effective_em
@@ -62,6 +63,9 @@ def body_html(block, heading):
         from .printed_toc import render_html
         return render_html(block['toc'])
     if not block.get('scripts'):
+        if block.get('tolerances'):
+            escaped = html.escape(block['text'], quote=False)
+            return re.sub(r'\^\{([+−\-\d.]+)\}_\{([+−\-\d.]+)\}', r'<sup>\1</sup><sub>\2</sub>', escaped)
         return block['text'] if block.get('printed_contents') else heading(block['text'])
     return (f'<!-- BODY_SCRIPT:{block["body_id"]} -->\n'+block['html_text']+
             '\n<!-- /BODY_SCRIPT -->')

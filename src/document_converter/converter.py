@@ -81,13 +81,14 @@ def _ocr(doc: pymupdf.Document, page_number: int, dpi: int) -> tuple[list[dict[s
 
 def _convert_pdf(source: Path, stage: Path, asset_name: str, *, copy_source: bool,
                  render_pages: bool, render_dpi: int, ocr_mode: str, ocr_dpi: int,
-                 include_toc: bool) -> tuple[str, dict[str, Any]]:
+                 include_toc: bool, pages: str | None = None,
+                 table_review: Path | None = None) -> tuple[str, dict[str, Any]]:
     from .pdf_document import convert_pdf
     # Retain the old keyword for callers; bookmarks are intentionally ignored.
     return convert_pdf(source, stage, asset_name, copy_source=copy_source,
                        render_pages=render_pages, render_dpi=render_dpi,
                        ocr_mode=ocr_mode, ocr_dpi=ocr_dpi,
-                       slug=_slug, sha256=_sha256, ocr=_ocr)
+                       slug=_slug, sha256=_sha256, ocr=_ocr, pages=pages, table_review=table_review)
 
 
 def _convert_text(source: Path) -> tuple[str, dict[str, Any]]:
@@ -101,12 +102,15 @@ def _convert_text(source: Path) -> tuple[str, dict[str, Any]]:
 
 
 def _convert(source: Path, stage: Path, asset_name: str, *, render_pages: bool, render_dpi: int,
-             ocr_mode: str, ocr_dpi: int, include_toc: bool) -> tuple[str, dict[str, Any]]:
+             ocr_mode: str, ocr_dpi: int, include_toc: bool, pages: str | None,
+             table_review: Path | None) -> tuple[str, dict[str, Any]]:
     suffix = source.suffix.lower()
     if suffix == ".pdf":
-        return _convert_pdf(source, stage, asset_name, copy_source=True, render_pages=render_pages,
+        return _convert_pdf(source, stage, asset_name, copy_source=pages is None, render_pages=render_pages,
                             render_dpi=render_dpi, ocr_mode=ocr_mode, ocr_dpi=ocr_dpi,
-                            include_toc=include_toc)
+                            include_toc=include_toc, pages=pages, table_review=table_review)
+    if pages is not None or table_review is not None:
+        raise ConversionError("页范围与表格复核标注仅适用于 PDF。")
     if suffix in {".html", ".htm"}:
         text, audit = convert_html(source)
     elif suffix == ".docx":
@@ -137,7 +141,8 @@ def _convert(source: Path, stage: Path, asset_name: str, *, render_pages: bool, 
 
 def convert_document(source: str | Path, output: str | Path | None = None, *, overwrite: bool = False,
                      render_pages: bool = False, render_dpi: int = 120, ocr: str = "none",
-                     ocr_dpi: int = 200, include_toc: bool = False) -> dict[str, Any]:
+                     ocr_dpi: int = 200, include_toc: bool = False, pages: str | None = None,
+                     table_review: Path | None = None) -> dict[str, Any]:
     """Create an auditable Markdown bundle from a supported document."""
     if ocr not in {"none", "auto", "all"}:
         raise ConversionError("OCR 模式必须是 none、auto 或 all。")
@@ -182,9 +187,9 @@ def convert_document(source: str | Path, output: str | Path | None = None, *, ov
     try:
         markdown, audit = _convert(source_path, stage, asset_name, render_pages=render_pages,
                                    render_dpi=render_dpi, ocr_mode=ocr, ocr_dpi=ocr_dpi,
-                                   include_toc=include_toc)
+                                   include_toc=include_toc, pages=pages, table_review=table_review)
         volume_targets: list[tuple[Path, Path]] = []
-        if audit.get("format") == "pdf":
+        if audit.get("format") == "pdf" and pages is None:
             staged_volume_dir = stage / volume_dir.name
             try:
                 audit["volumes"] = write_volumes(markdown, audit["pdf_pages"], staged_volume_dir,
@@ -200,6 +205,9 @@ def convert_document(source: str | Path, output: str | Path | None = None, *, ov
         staged_md = stage / output_path.name
         staged_audit = stage / audit_path.name
         staged_md.write_text(markdown, encoding="utf-8", newline="\n")
+        if audit.get("table_evidence_version"):
+            audit["markdown_sha256"] = _sha256(staged_md)
+            audit["structure_sha256"] = _sha256(stage / audit["structure_asset"])
         staged_audit.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         backed_up: list[tuple[Path, Path]] = []
         committed: list[Path] = []

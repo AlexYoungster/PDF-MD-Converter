@@ -62,7 +62,7 @@ def test_numeric_replacement_has_local_evidence(tmp_path):
 def test_same_page_cell_swap_defeats_global_character_bag(tmp_path):
     source, md = fixture(tmp_path, table=True)
     text = md.read_text(encoding='utf-8')
-    assert '<td>' in text
+    assert '<td id="p00001-t01-' in text
     text = text.replace('Speed 120', 'TEMP_MARKER').replace('Feed 240', 'Speed 120').replace('TEMP_MARKER', 'Feed 240')
     md.write_text(text, encoding='utf-8')
     checker, summary = inspect(source, md, tmp_path)

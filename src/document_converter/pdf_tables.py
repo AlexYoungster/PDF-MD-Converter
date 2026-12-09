@@ -16,6 +16,8 @@ from typing import Any
 from .units import cell_unit, unit_html
 from .fraction_layout import detect_fractions, atomic_glyphs, cell_layout, fraction_html
 from .pdf_figures import CAPTION
+from .table_evidence import cell_attributes
+from .paragraph_geometry import merge_tolerance_runs, paragraph_boxes
 
 import pymupdf
 
@@ -221,7 +223,11 @@ def _model(native: Any, chars: list[dict], drawings: list[dict], table_id: str) 
             "merged_cells": sum(c["rowspan"] > 1 or c["colspan"] > 1 for c in cells)}
 
 
-def editable_table(table: dict) -> str:
+def editable_table(table: dict, expression_layout=None) -> str:
+    def render_value(cell):
+        value = fraction_html(cell, lambda t: unit_html(t, _html_cell)).replace('\n', '<br>')
+        return expression_layout.render(value) if expression_layout else value
+
     if table["geometry_gaps"]:
         # Do not invent blank cells in a non-rectangular native grid. The exact
         # rendered table remains directly above this audit view in the Markdown.
@@ -230,8 +236,8 @@ def editable_table(table: dict) -> str:
             if cell.get("geometry_gap") or not cell["text"]:
                 continue
             span = f"；跨 {cell['rowspan']} 行、{cell['colspan']} 列" if cell["rowspan"] > 1 or cell["colspan"] > 1 else ""
-            value = fraction_html(cell, lambda t: unit_html(t, _html_cell)).replace('\n', '<br>')
-            entries.append(f'<li>第 {cell["row"] + 1} 行，第 {cell["column"] + 1} 列{span}：{value}</li>')
+            value = render_value(cell)
+            entries.append(f'<li{cell_attributes(cell)}>第 {cell["row"] + 1} 行，第 {cell["column"] + 1} 列{span}：{value}</li>')
         return ('<p>该表含非矩形分区，以下保留原单元格坐标；上方原版表格图为完整视觉结构。</p>\n'
                 '<ol>\n' + '\n'.join(entries) + '\n</ol>')
     lines = ['<table border="1" cellspacing="0" cellpadding="4">']
@@ -240,8 +246,8 @@ def editable_table(table: dict) -> str:
         for cell in sorted((c for c in table["cells"] if c["row"] == row), key=lambda c: c["column"]):
             attrs = f' rowspan="{cell["rowspan"]}"' if cell["rowspan"] > 1 else ""
             attrs += f' colspan="{cell["colspan"]}"' if cell["colspan"] > 1 else ""
-            value = fraction_html(cell, lambda t: unit_html(t, _html_cell)).replace("\n", "<br>")
-            lines.append(f"<td{attrs}>{value}</td>")
+            value = render_value(cell)
+            lines.append(f"<td{attrs}{cell_attributes(cell)}>{value}</td>")
         lines.append("</tr>")
     lines.append("</table>")
     return "\n".join(lines)
@@ -270,6 +276,67 @@ def render_table(page: pymupdf.Page, table: dict, folder: Path, asset_name: str,
     image.save(folder / name)
     table["image"] = f"{asset_name}/tables/{name}"
     table["image_dpi"] = dpi
+
+
+def _open_side_tables(page, drawings, chars, existing):
+    """Recover open-sided ruled grids using outer horizontal rules and interior dividers."""
+    horizontal, vertical = [], []
+    for path in drawings:
+        if path['type'] != 's' or path.get('dashes', '[] 0') != '[] 0':
+            continue
+        for item in path['items']:
+            if item[0] != 'l':
+                continue
+            a, b = item[1:]
+            if abs(a.y - b.y) < .3 and abs(b.x - a.x) >= page.rect.width * .40:
+                horizontal.append((min(a.x, b.x), (a.y + b.y) / 2, max(a.x, b.x), path['width']))
+            elif abs(a.x - b.x) < .3 and abs(b.y - a.y) >= 6:
+                vertical.append(((a.x + b.x) / 2, min(a.y, b.y), max(a.y, b.y)))
+    # Border rules must be heavier than at least one interior rule. Use adjacent
+    # heavy rules with the same endpoints to avoid swallowing the next table.
+    for left, top, right, weight in sorted(set(horizontal), key=lambda r: r[1]):
+        if weight < .5:
+            continue
+        same_width = sorted((y, w) for x0, y, x1, w in horizontal
+                            if abs(x0-left) < .6 and abs(x1-right) < .6 and y > top + 2)
+        bottom = next((y for y, w in same_width if w >= .5), None)
+        if bottom is None and len(same_width) >= 3:
+            # A table can end in a thin rule. Require both full-height
+            # dividers to terminate there, with no matching outer rule below.
+            bottom = same_width[-1][0]
+            continuous = []
+            for x in cluster([x for x, _, _ in vertical if left+2 < x < right-2]):
+                segments = sorted((a, b) for v, a, b in vertical if abs(v-x) < .6 and top-.6 <= a < bottom-.6)
+                end = top
+                for a, b in segments:
+                    if a > end+.6:
+                        break
+                    end = max(end, b)
+                if abs(end-bottom) < .6:
+                    continuous.append(x)
+            if len(continuous) < 2:
+                continue
+        if not bottom or bottom-top < 30 or sum(y < bottom-2 and w < weight*.8 for y, w in same_width) < 2:
+            continue
+        box = pymupdf.Rect(left, top, right, bottom)
+        if any((box & candidate).get_area() > 1 for candidate in existing):
+            continue
+        inside_x = [x for x, y0, y1 in vertical if left+2 < x < right-2
+                    and top-.8 <= y0 < y1 <= bottom+.8]
+        if len(cluster(inside_x)) < 2:
+            continue
+        takes = [c for c in chars if inside(c, box) and c['text'].strip()]
+        if len(takes) < 24:
+            continue
+        sides = [((x, top), (x, bottom)) for x in (left, right)]
+        finder = page.find_tables(clip=box + (-1, -1, 1, 1), paths=drawings, add_lines=sides)
+        candidates = [t for t in finder.tables if max(abs(a-b) for a, b in zip(box, t.bbox)) <= 1
+                      and t.row_count >= 3 and t.col_count >= 3]
+        if len(candidates) == 1:
+            native, = candidates
+            # Materialize while the finder owns its notion of the active page.
+            yield native, takes
+            existing.append(box)
 
 
 def extract_tables(page: pymupdf.Page, chars: list[dict], assets: Path, asset_name: str,
@@ -329,6 +396,26 @@ def extract_tables(page: pymupdf.Page, chars: list[dict], assets: Path, asset_na
                 result.append(fallback)
             except Exception as render_exc:
                 issues.append(f"{table_id}: fallback table image failed ({type(render_exc).__name__})")
+    native_boxes = [pymupdf.Rect(t.bbox) for t in found.tables]
+    grid_paths = [p for p in grid_paths if p['items']]
+    for index, (native, contained) in enumerate(_open_side_tables(page, grid_paths, chars, native_boxes),
+                                                len(found.tables) + 1):
+        table_id = f'p{page_number:05}-t{index:02}'
+        try:
+            table = _model(native, contained, drawings, table_id)
+        except ValueError:
+            continue
+        assigned = {i for c in table['cells'] for i in c['character_ids']}
+        if (table['geometry_gaps'] or assigned != {c['id'] for c in contained}
+                or assigned & claimed or sum(bool(c['text']) for c in table['cells']) < 7):
+            continue
+        table['grid_origin'] = 'open_sides_from_original_horizontal_endpoints'
+        for cell in table['cells']:
+            if unit := cell_unit(cell['text']):
+                cell['unit'] = unit
+        render_table(page, table, assets / 'tables', asset_name)
+        result.append(table)
+        claimed.update(assigned)
     return result, issues
 
 
@@ -387,7 +474,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
             if candidates:
                 delta = min(candidates)[2]
                 scripts[char["id"]] = "sup" if delta < 0 else "sub"
-        value = "".join(char["text"].translate(
+        value = "".join(char["paragraph_display"] if "paragraph_display" in char else char["text"].translate(
             _SUPERSCRIPT if scripts.get(char["id"]) == "sup" else _SUBSCRIPT)
                        if char["id"] in scripts else char["text"] for char in ordered)
         return re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", value).strip()
@@ -399,7 +486,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
 
     physical_lines = []
     for (block, source_line), group in source_lines.items():
-        ordered = sorted(group, key=lambda c: c["id"])
+        ordered = sorted(group, key=lambda c: c.get("layout_order", c["id"]))
         # Non-horizontal lines (e.g. 90 deg rotated figure captions) advance
         # along their direction vector, not left-to-right on one Y baseline.
         if ordered and abs(ordered[0]["direction"][0]) <= 0.9:
@@ -455,6 +542,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
         else:
             reunited.append(line)
     lines = reunited
+    lines = merge_tolerance_runs(lines, render_source_line)
 
     # Reunite isolated script runs using the same glyph evidence as tables.
     # Ordinary mixed-font source lines retain their native order and baseline.
@@ -524,7 +612,14 @@ def body_blocks(chars: list[dict], excluded: set[int],
         header_lines = [line for line in top_band
                         if line is title or line["text"].strip().isdigit()]
         lines = [line for line in lines if line not in header_lines]
-    caption_starts = [line for line in lines if CAPTION.match(line["text"])]
+    def starts_caption(line):
+        # A wrapped in-text citation can begin with the same figure number as
+        # a caption. A subfigure reference immediately followed by prose is
+        # evidence of the surrounding sentence continuing across the line.
+        return CAPTION.match(line['text']) and not re.match(
+            r'^图\s*\d+(?:\s*[-－—.]\s*\d+)+\s*[a-z](?:[、，）),]|\s*所示)', line['text'], re.I)
+
+    caption_starts = [line for line in lines if starts_caption(line)]
     caption_continuations: set[tuple[int, int]] = set()
     captions = []
     subcaption_re = re.compile(r"^(?:[（(]\s*[a-z]\s*[）)]|[a-z]\s*[）)])", re.I)
@@ -545,11 +640,13 @@ def body_blocks(chars: list[dict], excluded: set[int],
             centered = abs(center - continuation_center) <= start["size"] * .4
             same_block = continuation["block"] == start["block"]
             gap = continuation["y"] - previous["y"]
-            if (not previous["size"] * .45 < gap <= previous["size"] * 1.58
-                    or CAPTION.match(continuation["text"])
+            if (not previous["size"] * .35 < gap <= previous["size"] * (2.1 if same_block else 1.58)
+                    or starts_caption(continuation)
                     or re.match(r"^(?:表\s*\d|[·•.\s]*\d{1,4}[·•.\s]*$)", continuation["text"])):
                 continue
             label = subcaption_re.match(continuation["text"])
+            native_caption_wrap = (same_block and continuation_width <= width * 1.10
+                                   and abs(center - continuation_center) <= start["size"])
             if label or subcaptions:
                 aligned = centered and continuation_width <= width * 1.18 and continuation["size"] <= start["size"] * 1.03
             elif same_block:
@@ -557,7 +654,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
                            or abs(continuation["x"] - start["x"]) <= start["size"])
             else:
                 aligned = centered and continuation_width <= width * .9
-            if not aligned or not start["line"] < continuation["line"] <= previous["line"] + 3:
+            if not (aligned or native_caption_wrap) or not start["line"] < continuation["line"] <= previous["line"] + 3:
                 continue
             left, right = caption["text"].rstrip(), continuation["text"].lstrip()
             caption["text"] = left + (" " if left[-1:].isascii() and right[:1].isascii() else "") + right
@@ -569,7 +666,7 @@ def body_blocks(chars: list[dict], excluded: set[int],
         captions.append(caption)
     flow = [line for line in lines
             if (line["block"], line["line"]) not in caption_continuations
-            and not CAPTION.match(line["text"])]
+            and not starts_caption(line)]
     left_edge = min((line["x"] for line in flow), default=left_edge)
     right_edge = max((line["right"] for line in flow), default=left_edge)
     common_size = median(line["size"] for line in flow) if flow else common_size
@@ -590,7 +687,17 @@ def body_blocks(chars: list[dict], excluded: set[int],
             if match.start() and text[match.start() - 1] in "。；！？":
                 cuts.append(match.start())
         boundaries = [0, *cuts, len(text)]
-        return [(text[start:end].strip(), line["ids"] if index == 0 else [])
+        # A rewritten glyph sequence may lack an exact character projection.
+        # Leave that line intact so no new block receives somebody else's box.
+        if not cuts or text != line["raw"].strip():
+            return [(text, line["ids"])]
+        indexes = []
+        offset = -(len(line["raw"]) - len(line["raw"].lstrip()))
+        for char in line["chars"]:
+            indexes.append((offset, char["id"]))
+            offset += len(char["text"])
+        return [(text[start:end].strip(), [ident for pos, ident in indexes
+                                          if (start == 0 or pos >= start) and (end == len(text) or pos < end)])
                 for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]))
                 if text[start:end].strip()]
 
@@ -627,15 +734,20 @@ def body_blocks(chars: list[dict], excluded: set[int],
                                     or abs(line["x"] - previous_line["x"]) > local_size * .5))
             continues_split_line = len(segments) > 1 and segment_index == 0 and current is not None
             jumps_left = current is not None and line["x"] < current["x"] - max(35.0, common_size * 2)
+            prior_line = previous_line or line
+            different_lane = (previous_line is not None and line["right"] - line["x"] > common_size * 2
+                              and (line["x"] >= prior_line["right"] + max(5, common_size * .5)
+                                   or prior_line["x"] >= line["right"] + max(5, common_size * .5)))
             crosses_table = previous_y is not None and any(
                 previous_y < box[1] < line["y"] and line["x"] < box[2]
                 and line["right"] > box[0] for box in barriers or [])
             if current and (is_heading or is_item or displayed_formula or starts_indented or jumps_left
-                            or crosses_table or gap > local_size * 2.2 and not continues_split_line):
+                            or crosses_table or different_lane or gap > local_size * 2.2 and not continues_split_line):
                 flush()
             if current is None:
                 current = {"y": line["y"], "x": line["x"], "text": value,
                            "character_ids": list(ids), "_last_y": line["y"],
+                           "tolerances": [],
                            "_end_y": line["y"], "_block": line["block"], "_size": line["size"],
                            "page_flow": None if is_heading or is_item or displayed_formula else
                            {"first_x": line["x"], "last_y": line["y"],
@@ -648,6 +760,8 @@ def body_blocks(chars: list[dict], excluded: set[int],
                 current["_end_y"] = line["y"]
                 if current["page_flow"]:
                     current["page_flow"].update(last_y=line["y"], last_right=line["right"])
+            if line.get("tolerance") and segment_index == 0:
+                current["tolerances"].extend(line.get("deviation_pairs", [line["tolerance"]]))
             if segment_index < len(segments) - 1:
                 flush()
             if is_heading or displayed_formula:
@@ -689,8 +803,9 @@ def body_blocks(chars: list[dict], excluded: set[int],
                               "_end_y": top_y})
 
     from .body_script_layout import annotate_body
-    return annotate_body([{key: value for key, value in paragraph.items() if not key.startswith("_")}
-                          for paragraph in paragraphs], chars)
+    boxed = paragraph_boxes([{key: value for key, value in paragraph.items() if not key.startswith("_")}
+                             for paragraph in paragraphs], chars)
+    return annotate_body(boxed, chars)
 
 
 def content_rotation(chars: list[dict]) -> int:

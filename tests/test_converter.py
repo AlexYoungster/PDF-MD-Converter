@@ -245,7 +245,7 @@ def test_numbered_body_headings_are_structural_without_promoting_running_headers
     from document_converter.pdf_document import _heading
 
     assert _heading("3. 尺寸") == "#### 3. 尺寸"
-    assert _heading("1.2.1.2 基本规定") == "#### 1.2.1.2 基本规定"
+    assert _heading("1.2.1.2 基本规定") == "###### 1.2.1.2 基本规定"
     assert _heading("第1章 常用技术资料 7") == "第1章 常用技术资料 7"
 
 
@@ -419,6 +419,12 @@ def test_pdf_joins_prose_and_preserves_content_near_page_edges(tmp_path: Path) -
     assert not report["severity_counts"].get("error")
     audit = json.loads(Path(result["audit"]).read_text(encoding="utf-8"))
     assert audit["joined_page_boundaries"] == [2]
+    rows = [json.loads(line) for line in (path.parent / audit['structure_asset']).read_text(encoding='utf8').splitlines()]
+    prior = rows[0]['body_paragraphs'][-1]
+    opening = rows[1]['body_paragraphs'][0]
+    assert opening['continues'] == {'pdf_page': 1, 'paragraph_id': prior['id'], 'separator': ' '}
+    assert prior['source_boxes'] and opening['source_boxes']
+    assert all('continues' not in block for block in rows[3]['body_paragraphs'])
     assert audit["omitted_margin_characters"] == report["omitted_margin_characters"] > 0
 
 

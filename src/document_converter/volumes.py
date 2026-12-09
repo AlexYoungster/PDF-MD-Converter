@@ -45,6 +45,8 @@ def _opening_lines(section: str) -> list[str]:
             continue
         if line.startswith(("[原始 PDF 第 ", "来源：", "来源:")):
             continue
+        if re.fullmatch(r"P\d{1,5}", line):
+            continue
         # Never interpret table cells, embedded HTML or code as volume titles.
         if line.startswith(("|", "<", chr(96) * 3, "~~~", "---")):
             break

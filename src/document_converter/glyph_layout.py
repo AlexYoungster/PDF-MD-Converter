@@ -29,6 +29,91 @@ def table_text_lines(chars: list[dict]) -> list[str]:
     return table_layout(chars)['text'].split('\n') if chars else []
 
 
+def paired_deviations(groups, *, allow_unitless=False, allow_multiple_lines=False):
+    """Bind a size with two explicit deviation runs between its nominal and unit."""
+    # Plain numeric/tolerance columns and multi-line process cells already
+    # have other layout rules. This pass is for one printed baseline only.
+    if len(groups) < 3:
+        return []
+    bounds = []
+    for group in groups:
+        ordered = sorted((c for c in group['chars'] if c['text'].strip()), key=lambda c: c['origin'][0])
+        run = []
+        for char in ordered:
+            if run and (char['bbox'][0] - run[-1]['bbox'][2] > max(1.8, effective_em(char)*.36)
+                        or not re.fullmatch(r'[+−.\d-]', char['text'])):
+                bounds.append(run)
+                run = []
+            if re.fullmatch(r'[+−.\d-]', char['text']):
+                run.append(char)
+        if run:
+            bounds.append(run)
+    operands = [(run, text) for run in bounds if
+                (text := ''.join(c['text'] for c in run)) == '0' or re.fullmatch(r'[+−-]\d+\.\d+', text)]
+    matches = []
+    for host in groups:
+        ordered = sorted((c for c in host['chars'] if c['text'].strip()), key=lambda c: c['origin'][0])
+        for i, base in enumerate(ordered):
+            if not base['text'].isdigit():
+                continue
+            unit = ordered[i+1:i+3]
+            has_unit = ''.join(c['text'] for c in unit) == 'mm'
+            bare_number = allow_unitless and i == len(ordered)-1 and re.fullmatch(
+                r'\d+\.\d+', ''.join(c['text'] for c in ordered))
+            if not has_unit and not bare_number:
+                continue
+            em = effective_em(base)
+            if not allow_multiple_lines and any(g is not host and g['em'] >= em*.81 and
+                   abs(g['baseline'] - host['baseline']) > em*.65 for g in groups):
+                continue
+            unit_x = unit[0]['bbox'][0] if has_unit else base['bbox'][2]+em*2.3
+            if not em * .40 <= unit_x - base['bbox'][2] <= em * 3:
+                continue
+            nearby = []
+            for glyphs, value in operands:
+                shift = median(c['origin'][1] for c in glyphs) - base['origin'][1]
+                run_em = max(effective_em(c) for c in glyphs)
+                if (run_em < em*.81 and max(.65, em*.12) <= abs(shift) <= em*.64
+                        and -.2 <= glyphs[0]['bbox'][0] - base['bbox'][2] <= em*.65
+                        and -.2 <= unit_x - glyphs[-1]['bbox'][2] <= em*2.3):
+                    nearby.append((glyphs, value, shift, run_em))
+            upper = [item for item in nearby if item[2] < 0]
+            lower = [item for item in nearby if item[2] > 0]
+            if len(upper) != 1 or len(lower) != 1:
+                continue
+            high, low = upper[0], lower[0]
+            if bare_number and (high[1] != '0' or not low[1].startswith(('-', '−'))):
+                continue
+            if (high[1] == low[1] == '0'
+                    or min(high[0][-1]['bbox'][2], low[0][-1]['bbox'][2])
+                    <= max(high[0][0]['bbox'][0], low[0][0]['bbox'][0])
+                    or float(high[1].replace('−', '-')) < float(low[1].replace('−', '-'))):
+                continue
+            nominal = [base]
+            for previous in reversed(ordered[:i]):
+                if previous['text'] not in '0123456789.' or nominal[0]['bbox'][0] - previous['bbox'][2] > em*.36:
+                    break
+                nominal.insert(0, previous)
+            value = ''.join(c['text'] for c in nominal)
+            if not re.fullmatch(r'\d+(?:\.\d+)?', value):
+                continue
+            pair = []
+            for role, (run, bound, shift, run_em) in zip(('sup', 'sub'), (high, low)):
+                pair.append({'id': f's{run[0]["id"]}', 'role': role, 'base': value, 'value': bound,
+                             'side': 'right', 'base_character_ids': [c['id'] for c in nominal],
+                             'character_ids': [c['id'] for c in run], 'base_bbox': _bounds(nominal),
+                             'bbox': _bounds(run), 'base_em': em, 'script_em': run_em,
+                             'baseline_shift': shift, 'linear': value + ('^{' if role == 'sup' else '_{') + bound + '}',
+                             'evidence': 'small_aligned_deviation_pair_between_nominal_and_unit'})
+            matches.append(pair)
+    counts = defaultdict(int)
+    for pair in matches:
+        for claim in pair:
+            for ident in claim['character_ids']:
+                counts[ident] += 1
+    return [claim for pair in matches if all(counts[i] == 1 for s in pair for i in s['character_ids']) for claim in pair]
+
+
 def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
     """Keep script attachment evidence as well as searchable Unicode text.
 
@@ -38,6 +123,29 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
     """
     if not chars:
         return {'text': ''}
+    # A printed conditional pair can share a physical cell while occupying
+    # two distant baselines. Preserve the source's two clauses and their order.
+    native = defaultdict(list)
+    for char in chars:
+        if char['text'].strip():
+            native[char['block'], char['line']].append(char)
+    if len(native) == 2:
+        left, right = sorted(native.values(), key=lambda run: min(c['origin'][0] for c in run))
+        condition, result = (''.join(c['text'] for c in run) for run in (left, right))
+        em = median(effective_em(c) for c in right)
+        if (re.fullmatch(r'[\w./ α-ω]+\s*[＜＞<>≤≥=]\s*\d[\d. ～~]*', condition)
+                and re.fullmatch(r'[A-Za-zα-ω]\s*=\s*[+−-]?\d[\d. ]*°?', result)
+                and abs(median(c['origin'][1] for c in left) - median(c['origin'][1] for c in right)) <= em*.3
+                and min(c['bbox'][0] for c in right)-max(c['bbox'][2] for c in left) > em*4):
+            before, after = (table_layout(run, infer_scripts=infer_scripts) for run in (left, right))
+            parts = []
+            for i, item in enumerate((before, after)):
+                if i:
+                    parts.append({'text': '\n'})
+                parts.extend(item.get('script_parts', [{'text': item['text']}]))
+            return {'text': before['text'] + '\n' + after['text'],
+                    'linear_text': '\n'.join(item.get('linear_text', item['text']) for item in (before, after)),
+                    'scripts': [s for item in (before, after) for s in item.get('scripts', [])], 'script_parts': parts}
     if sum(abs(c['direction'][0]) > .9 for c in chars) < len(chars) * .7:
         groups = defaultdict(list)
         for c in chars:
@@ -59,8 +167,10 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
         else:
             groups.append({'chars': [c], 'baseline': c['origin'][1], 'em': em})
 
-    roles = {}
-    scripts, reviews = [], []
+    scripts = paired_deviations(groups, allow_unitless=True) if infer_scripts else []
+    roles = {ident: s['role'] for s in scripts for ident in s['character_ids']}
+    claimed = set(roles)
+    reviews = []
     # Decimal tolerances are two-dimensional annotations, not fragments of an
     # integer exponent. Keep the complete signed decimal and its aligned lower
     # bound together on their original physical lines.
@@ -81,7 +191,7 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
     # Script runs must be locally smaller, vertically displaced and immediately
     # to the right of a base glyph. Equal-size fraction rows stay separate.
     for gi, group in enumerate(groups):
-        if not infer_scripts or gi in protected:
+        if not infer_scripts:
             continue
         ordered = sorted(group['chars'], key=lambda c: (c['bbox'][0], c['id']))
         runs = []
@@ -96,7 +206,7 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
         for run in runs:
             nonspace = [c for c in run if c['text'].strip()]
             annotation = all(c['text'] in FOOTNOTES for c in nonspace)
-            if not nonspace or any('\ue000' in c['text'] for c in nonspace):
+            if not nonspace or any('\ue000' in c['text'] or c['id'] in claimed for c in nonspace):
                 continue
             # Prose punctuation (e.g. halfwidth-em CJK '：') is never a standalone
             # superscript/subscript or left prescript on an adjacent numeral.
@@ -110,7 +220,7 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
                 if hi == gi:
                     continue
                 for base in host['chars']:
-                    if (not base['text'].strip() or base['text'] in FOOTNOTES
+                    if (base['id'] in claimed or not base['text'].strip() or base['text'] in FOOTNOTES
                             or not (base['text'][-1].isalnum() or base['text'] in ')]）］'
                                     or unicodedata.category(base['text'][-1]).startswith('S'))):
                         continue
@@ -130,6 +240,18 @@ def table_layout(chars: list[dict], *, infer_scripts=True) -> dict:
                         continue
                     boundary_gap = (first['bbox'][0]-base['bbox'][2] if side == 'right'
                                     else base['bbox'][0]-nonspace[-1]['bbox'][2])
+                    if gi in protected:
+                        # Preserve decimal clusters. A single smaller digit
+                        # between a variable and '=' on the same native PDF
+                        # line is a subscript even if its RHS contains a decimal.
+                        native = (base['block'], base['line'])
+                        if not (len(nonspace) == 1 and first['text'].isdigit() and side == 'right'
+                                and shift > 0 and base['text'].isalpha() and base['text'].isascii()
+                                and (first['block'], first['line']) == native
+                                and 0 <= first['bbox'][0] - base['origin'][0] <= base_em
+                                and any(c['text'] == '=' and (c['block'], c['line']) == native
+                                        and 0 <= c['bbox'][0] - first['bbox'][2] <= base_em for c in host['chars'])):
+                            continue
                     gap = max(0, boundary_gap)
                     if (boundary_gap >= -base_em*.25 and gap <= max(3.0, base_em*.65)
                             and nonspace[-1]['bbox'][2]-first['bbox'][0] <= max(12, base_em*5)):

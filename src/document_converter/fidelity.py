@@ -26,7 +26,9 @@ import unicodedata
 
 import pymupdf
 from bs4 import BeautifulSoup
+from .compound_math import verify_compound_expressions
 from .math_witness import read_cell, verify_fraction, unclaimed_fraction_bars
+from .expression_witness import check_expressions, read_expressions
 from .page_margins import detect_margins, margin_exclusions
 from .page_markers import inspection_markers, page_number
 from .pdf_figures import FIGURE, is_bitmap_rule
@@ -82,6 +84,7 @@ class Region:
     body_id: str | None = None
     toc_id: str | None = None
     toc_fields: dict = field(default_factory=dict)
+    expressions: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -148,17 +151,22 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                         lo, hi = (cursor + hit.start(), cursor + hit.end()) if hit else (marker.end(), close)
                         cursor = hi
                         scripts, script_errors = read_scripts(cell)
-                        value, display, fractions, math_errors = read_cell(cell)
+                        display = cell.get_text()
+                        expressions = read_expressions(cell)
+                        value, _, fractions, math_errors = read_cell(cell)
                         regions.append(Region(value, anchor.end() + lo, anchor.end() + hi,
                                               'cell', marker[1], row_number, column, rowspan, colspan,
-                                              display, fractions, math_errors, scripts, script_errors))
+                                              display, fractions, math_errors, scripts, script_errors,
+                                              expressions=expressions))
                         column += colspan
             else:
                 # Nonrectangular tables are exported as coordinate-labelled li.
                 cursor = marker.end()
                 for li in soup.find_all('li'):
                     scripts, script_errors = read_scripts(li)
-                    value, display, fractions, math_errors = read_cell(li)
+                    display = li.get_text()
+                    expressions = read_expressions(li)
+                    value, _, fractions, math_errors = read_cell(li)
                     label = re.match(r'第\s*(\d+)\s*行，第\s*(\d+)\s*列(?:；跨\s*(\d+)\s*行、\s*(\d+)\s*列)?：', value)
                     hit = re.search(r'<li\b[^>]*>.*?</li>', raw[cursor:close], re.S)
                     lo, hi = (cursor + hit.start(), cursor + hit.end()) if hit else (marker.end(), close)
@@ -167,12 +175,15 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                         regions.append(Region(value[label.end():], anchor.end() + lo, anchor.end() + hi,
                                               'cell', marker[1], int(label[1]) - 1, int(label[2]) - 1,
                                               int(label[3] or 1), int(label[4] or 1),
-                                              display[label.end():], fractions, math_errors, scripts, script_errors))
+                                              display[label.end():], fractions, math_errors, scripts, script_errors,
+                                              expressions=expressions))
         # Mask only known wrappers; preserve arbitrary source text/ASCII symbols.
         body = list(raw)
         for lo, hi in table_spans + figure_spans:
             body[lo:hi] = ' ' * (hi - lo)
         body = ''.join(body)
+        body = re.sub(r'(?m)^<!-- PRINTED_PAGE:(\d+) -->\n[ \t]*\nP\1[ \t]*$',
+                      lambda match: re.sub(r'[^\n]', ' ', match[0]), body)
         body = re.sub(r'(?ms)^<details>\n<summary>OCR 候选文本（需对照原页）</summary>\n.*?^</details>[ \t]*$',
                       lambda match: ' ' * len(match[0]), body)
         contents = list(re.finditer(r'(?ms)^<!-- PRINTED_TOC -->\n(.*?)\n<!-- /PRINTED_TOC -->[ \t]*$', body))
@@ -209,6 +220,18 @@ def parse_markdown(text: str) -> tuple[list[MarkdownPage], list[int]]:
                                                   'prefix': prefix_text, 'prefix_page': prefix_page}))
         for match in reversed(contents):
             body = body[:match.start()]+' '*(match.end()-match.start())+body[match.end():]
+        expression_blocks = list(re.finditer(
+            r'(?ms)^<!-- BODY_EXPRESSIONS -->\n(.*?)\n<!-- /BODY_EXPRESSIONS -->[ \t]*$', body))
+        for match in expression_blocks:
+            node = BeautifulSoup(match[1], 'html.parser')
+            scripts, errors = read_scripts(node)
+            expressions = read_expressions(node)
+            marker = re.search(r'<!-- BODY_SCRIPT:([^>\s]+) -->', match[1])
+            regions.append(Region(node.get_text(), anchor.end() + match.start(), anchor.end() + match.end(),
+                                  scripts=scripts, script_errors=errors, body_id=marker[1] if marker else None,
+                                  expressions=expressions))
+        for match in reversed(expression_blocks):
+            body = body[:match.start()] + ' ' * (match.end() - match.start()) + body[match.end():]
         semantic = list(re.finditer(r'(?ms)^<!-- BODY_SCRIPT:([^>\s]+) -->\n(.*?)\n<!-- /BODY_SCRIPT -->[ \t]*$', body))
         for match in semantic:
             node = BeautifulSoup(match[2], 'html.parser')
@@ -357,6 +380,7 @@ class Inspector:
         self.checked_assets: set[str] = set()
         self.image_checks = 0
         self.fraction_checks = 0
+        self.expression_checks = 0
         self.script_checks = 0
         self.script_review_glyphs = 0
         self.script_cross_cell_candidates = 0
@@ -366,9 +390,9 @@ class Inspector:
         self.contents_leader_characters = 0
         self.math_syntax_characters = 0
         self.source_hash, self.md_hash = fingerprint(self.source), fingerprint(self.markdown)
-        self.algorithm_hash = hashlib.sha256((fingerprint(Path(__file__)) +
-            fingerprint(Path(__file__).with_name('math_witness.py')) +
-            fingerprint(Path(__file__).with_name('script_witness.py'))).encode()).hexdigest()
+        witnesses = ('math_witness.py', 'script_witness.py', 'expression_witness.py', 'compound_math.py')
+        self.algorithm_hash = hashlib.sha256((fingerprint(Path(__file__)) + ''.join(
+            fingerprint(Path(__file__).with_name(name)) for name in witnesses)).encode()).hexdigest()
         self.audit: dict = {}
         self.structures: dict[int, dict] = {}
         audit_path = markdown.with_suffix('.audit.json')
@@ -426,12 +450,15 @@ class Inspector:
                 self.presentation_pages.add(page)
         # Compare actual MD to archived structured text as a second witness.
         # Agreement here alone can never prove fidelity to the source PDF.
-        if region and (compact(cell.get('source_text', cell['text'])) != compact(region.text)
+        if region and (compact(cell.get('source_text', cell.get('raw_text', cell['text']))) != compact(region.text)
                        or compact(cell['text']) != compact(region.display_text if region.display_text is not None else region.text)):
             self.add('structure_markdown_difference', 'error', page, 'Markdown 单元格与转换时保存的单元格文字不同',
                      region=region, source=cell['text'], converted=region.text, bbox=cell['bbox'],
                      witness='structure.jsonl (secondary evidence)')
         if region:
+            if {e['id'] for e in region.expressions} != {e['id'] for e in cell.get('expressions', [])}:
+                self.add('expression_cell_difference', 'error', page, '表达式锚与物理单元格不一致',
+                         region=region, bbox=cell['bbox'])
             if cell.get('fraction_reviews'):
                 self.add('fraction_layout_review', 'review', page,
                          '分式候选仍有未支持的符号或叠放关系；保留原文和原表图，未自动猜写',
@@ -668,6 +695,24 @@ class Inspector:
                 self.add('structure_coordinate_mismatch', 'error', number, '保存的表格坐标系与原 PDF 归一化页面不一致')
                 structure = None
         if structure:
+            from .expression_layout import font_fractions
+            expression_records = [*structure.get('body_expressions', []),
+                                  *(e for table in structure.get('tables', []) for cell in table['cells']
+                                    for e in cell.get('expressions', []))]
+            expression_observations = [e for region in md.regions for e in region.expressions]
+            if expression_records or expression_observations:
+                self.expression_checks += len(expression_observations)
+                expression_errors = check_expressions(expression_observations, expression_records, page,
+                                                      chars, page.get_drawings(), fonts=font_fractions(page, chars))
+                if any(r['kind'] in ('compound_equation', 'fraction_range_part') for r in expression_records):
+                    from .pdf_tables import characters
+
+                    expression_errors.extend(verify_compound_expressions(
+                        structure, characters(page), page.get_drawings(), [r['id'] for r in expression_observations]))
+                if expression_errors:
+                    self.add('expression_evidence_difference', 'error', number,
+                             '公式或嵌入字体表达式的原页绑定与 Markdown 标记不一致',
+                             issues=expression_errors)
             self.check_figures(page, chars, md, structure.get('figures', []), verify_images)
             if 'omitted_margin_images' in structure:
                 self.page_metrics[-1]['uncovered_source_images'] = self.check_source_images(page, md, structure)
@@ -967,7 +1012,11 @@ class Inspector:
         self.presentation_pages = set()
         pages, numbers = parse_markdown(self.text)
         with pymupdf.open(self.source) as doc:
-            expected = list(range(1, len(doc) + 1))
+            expected = (self.audit.get('converted_pdf_pages') if self.audit.get('partial')
+                        else list(range(1, len(doc) + 1)))
+            if (not isinstance(expected, list) or not expected or expected != sorted(set(expected))
+                    or any(type(number) is not int or not 1 <= number <= len(doc) for number in expected)):
+                raise ValueError('检查范围与原书页码不一致')
             if numbers != expected:
                 self.add('page_anchor_difference', 'error', None, 'PDF 页锚不连续、缺页、重复或顺序与原文件不同',
                          missing_pages=sorted(set(expected) - set(numbers)),
@@ -984,7 +1033,10 @@ class Inspector:
             valid_pages = [p for p in pages if 1 <= p.number <= len(doc)]
             if page_limit:
                 valid_pages = valid_pages[:page_limit]
-            margins = detect_margins(doc) if self.audit.get('margin_filter') else {}
+            margin_pages = (sorted({p + offset for p in expected for offset in range(-4, 5)
+                                    if 1 <= p + offset <= len(doc)}) if self.audit.get('partial') else None)
+            margins = (detect_margins(doc, margin_pages, include_printed=bool(self.audit.get('table_evidence_version')))
+                       if self.audit.get('margin_filter') else {})
             for i, md in enumerate(valid_pages):
                 try:
                     with oriented(doc, md.number - 1) as (page, chars, angle):
@@ -1034,6 +1086,7 @@ class Inspector:
                    'pdf_pages': total_pages, 'checked_pages': len(self.page_metrics),
                    'page_anchor_count': len(numbers), 'image_checks': self.image_checks,
                    'fraction_checks': self.fraction_checks,
+                   'expression_checks': self.expression_checks,
                    'script_checks': self.script_checks,
                    'script_review_glyphs': self.script_review_glyphs,
                    'script_cross_cell_candidates': self.script_cross_cell_candidates,

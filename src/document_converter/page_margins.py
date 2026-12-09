@@ -125,14 +125,90 @@ def _edge_rows(lines: list[tuple], width: float, height: float) -> list[MarginRo
     return result
 
 
-def detect_margins(doc: pymupdf.Document) -> dict[int, list[MarginRow]]:
-    return repeated_margins({number: _candidates(page) for number, page in enumerate(doc, 1)})
+def _printed_header(page, rows):
+    """Recover an isolated page label from adjacent glyphs at a header edge."""
+    width, height = page.cropbox.width, page.cropbox.height
+    sides = defaultdict(list)
+    for block in page.get_text('rawdict', flags=pymupdf.TEXTFLAGS_TEXT,
+                               clip=pymupdf.Rect(0, 0, width, height * .095))['blocks']:
+        for line in block.get('lines', []):
+            if line['dir'][0] < .98:
+                continue
+            for span in line['spans']:
+                for char in span['chars']:
+                    x, y = char['origin']
+                    if char['c'].strip() and y < .085 * height and (x < .22 * width or x > .78 * width):
+                        sides[x > width / 2].append((y, x, char['c'], tuple(char['bbox']), span['size']))
+    hits = []
+    for glyphs in sides.values():
+        bands = []
+        for glyph in sorted(glyphs):
+            if not bands or glyph[0] - bands[-1][0][0] > 1.6:
+                bands.append([])
+            bands[-1].append(glyph)
+        for band in bands:
+            band.sort(key=lambda item: item[1])
+            raw = ''.join(item[2] for item in band)
+            value = unicodedata.normalize('NFKC', raw)
+            size = band[0][4]
+            match = re.fullmatch(r'P?([0-9]{1,5})', value, flags=re.I)
+            if not match or any(b[1] - a[3][2] > size * .6 for a, b in zip(band, band[1:])):
+                continue
+            if len({round(item[4], 1) for item in band}) != 1:
+                continue
+            has_title = any(row.kind == 'header' and row.number is None
+                            and abs(row.y - band[0][0] / height) < .018 for row in rows)
+            hits.append(MarginRow('printed_header', band[0][1] / width, band[0][0] / height,
+                                  raw, [item[3] for item in band], size,
+                                  '' if value[:1].upper() == 'P' and has_title else 'printed', int(match[1])))
+    return hits[0] if len(hits) == 1 else None
 
 
-def detect_running_images(doc: pymupdf.Document) -> dict[int, list[tuple]]:
+def _title_at_printed_header(page, printed):
+    width, height = page.cropbox.width, page.cropbox.height
+    candidates = []
+    top = pymupdf.Rect(0, 0, width, height * .095)
+    for block in page.get_text('dict', flags=pymupdf.TEXTFLAGS_TEXT, clip=top)['blocks']:
+        for line in block.get('lines', []):
+            x0, y0, x1, y1 = line['bbox']
+            if line['dir'][0] < .98 or x0 < .22 * width or x1 > .78 * width:
+                continue
+            spans = [span for span in line['spans'] if span['text'].strip()]
+            if not spans:
+                continue
+            baseline = max(spans, key=lambda span: len(span['text']))['origin'][1] / height
+            if abs(baseline - printed.y) * height > 2.5:
+                continue
+            raw = ''.join(span['text'] for span in line['spans'])
+            key = ''.join(unicodedata.normalize('NFKC', raw).casefold().split())
+            if len(key) >= 4 and any(c.isalpha() for c in key):
+                candidates.append(MarginRow('header', x0 / width, baseline, raw,
+                                            [tuple(line['bbox'])], y1 - y0, key, None))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def detect_margins(doc: pymupdf.Document, pages=None, *, include_printed=True) -> dict[int, list[MarginRow]]:
+    numbers = range(1, len(doc) + 1) if pages is None else pages
+    candidates = {}
+    for number in numbers:
+        page = doc[number - 1]
+        rows = _candidates(page)
+        printed = _printed_header(page, rows) if include_printed else None
+        if printed:
+            rows.append(printed)
+            title = _title_at_printed_header(page, printed)
+            if title:
+                rows.append(title)
+        candidates[number] = rows
+    return repeated_margins(candidates)
+
+
+def detect_running_images(doc: pymupdf.Document, pages=None) -> dict[int, list[tuple]]:
     """Match identical small bitmaps wholly inside the outer page margins."""
     groups = defaultdict(list)
-    for number, page in enumerate(doc, 1):
+    numbers = range(1, len(doc) + 1) if pages is None else pages
+    for number in numbers:
+        page = doc[number - 1]
         width, height = page.cropbox.width, page.cropbox.height
         bands = [(0, 0, width, height * .09), (0, height * .925, width, height)]
         for side, band in enumerate(bands):
@@ -206,5 +282,6 @@ def margin_exclusions(chars: list[dict], rows: list[MarginRow], width: float, he
         expected = sorted(char for char in row.text if not char.isspace())
         if matched and actual == expected:
             excluded.update(c["id"] for c in matched)
-            evidence.append({"kind": row.kind, "text": row.text, "bboxes": [list(box) for box in boxes]})
+            evidence.append({"kind": row.kind, "text": row.text, "bboxes": [list(box) for box in boxes]}
+                            | ({"number": row.number} if row.kind == "printed_header" else {}))
     return excluded, evidence
